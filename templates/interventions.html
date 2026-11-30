@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interventions | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link active" href="{{ url_for('liste_interventions') }}">🔧 Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+    {% if session.get('role') == 'Admin' %}
+    <a class="nav-link" href="{{ url_for('gestion_utilisateurs') }}">👤 Utilisateurs</a>
+    {% endif %}
+
+    <div class="nav-user">
+        <span>{{ session.get('nom_complet') or session.get('nom_utilisateur', 'Utilisateur') }}</span>
+        <small>{{ session.get('role', 'Consultation') }}</small>
+    </div>
+    <a class="nav-link" href="{{ url_for('changer_mot_de_passe') }}">🔒 Mot de passe</a>
+    <form method="POST" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="nav-link nav-logout" type="submit">↩ Déconnexion</button>
+    </form>
+
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        Laboratoire réseau
+        <small>Mode démonstration</small>
+    </div>
+</aside>
+
+<main class="main incident-page">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+        <div class="flash-container">
+            {% for categorie, message in messages %}
+            <div class="flash-message {{ categorie }}">{{ message }}</div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    {% endwith %}
+
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">SUPERVISION RÉSEAU</p>
+            <h1>Gestion des interventions</h1>
+            <p class="subtitle">Affectation et suivi des actions techniques sur les incidents.</p>
+        </div>
+        <div class="mode-badge">{{ incidents|length }} résultat(s)</div>
+    </header>
+
+    <section class="panel">
+        <form method="GET" action="{{ url_for('liste_interventions') }}"
+              class="incident-filters">
+            <label class="sr-only" for="intervention-search">
+                Rechercher un équipement ou un incident
+            </label>
+            <input id="intervention-search" type="search" name="recherche"
+                   value="{{ recherche }}"
+                   placeholder="Rechercher un équipement ou un incident">
+
+            <label class="sr-only" for="intervention-status">Filtrer par statut</label>
+            <select id="intervention-status" name="statut">
+                <option value="">Tous les statuts</option>
+                <option value="Ouvert" {% if statut_filtre == 'Ouvert' %}selected{% endif %}>Ouverts</option>
+                <option value="Résolu" {% if statut_filtre == 'Résolu' %}selected{% endif %}>Résolus</option>
+            </select>
+
+            <label class="sr-only" for="intervention-priority">Filtrer par priorité</label>
+            <select id="intervention-priority" name="priorite">
+                <option value="">Toutes les priorités</option>
+                {% for priorite in priorites %}
+                <option value="{{ priorite }}" {% if priorite_filtre == priorite %}selected{% endif %}>
+                    {{ priorite }}
+                </option>
+                {% endfor %}
+            </select>
+
+            <button class="btn-success" type="submit">Filtrer</button>
+            <a class="btn-secondary" href="{{ url_for('liste_interventions') }}">Réinitialiser</a>
+        </form>
+
+        {% if incidents %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>N°</th>
+                        <th>Équipement</th>
+                        <th>Incident</th>
+                        <th>Niveau</th>
+                        <th>Priorité</th>
+                        <th>Statut</th>
+                        <th>Technicien</th>
+                        <th>Résolu le</th>
+                        <th>Détail</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for incident in incidents %}
+                    <tr>
+                        <td>#{{ incident["id"] }}</td>
+                        <td><strong>{{ incident["equipement"] }}</strong></td>
+                        <td>{{ incident["message"] }}</td>
+                        <td>{{ incident["niveau"] }}</td>
+                        <td>
+                            <span class="priority-badge priority-{{ incident['priorite']|lower|replace('é', 'e') }}">
+                                {{ incident["priorite"] }}
+                            </span>
+                        </td>
+                        <td>
+                            {% if incident["statut"] == 'Ouvert' %}
+                            <span class="status down">● Ouvert</span>
+                            {% else %}
+                            <span class="status up">● Résolu</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ incident["technicien_assigne"] or "Non assigné" }}</td>
+                        <td>{{ incident["date_resolution"] or "—" }}</td>
+                        <td>
+                            <a class="btn-secondary intervention-open"
+                               href="{{ url_for('detail_intervention', incident_id=incident['id']) }}">
+                                Consulter
+                            </a>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty">
+            <h3>Aucun incident trouvé</h3>
+            <p>Modifie les filtres ou réinitialise la recherche.</p>
+        </div>
+        {% endif %}
+    </section>
+
+    <footer>NetWatch · Gestion des interventions · Prototype pédagogique</footer>
+</main>
+</body>
+</html>

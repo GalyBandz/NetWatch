@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Journal d’activités | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">▤ Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+    <a class="nav-link" href="{{ url_for('parametres_supervision') }}">⚙ Paramètres</a>
+    <a class="nav-link active" href="{{ url_for('journal_activites') }}">◫ Journal</a>
+</aside>
+
+<main class="main incident-page">
+    <header class="topbar topbar-compact">
+        <div>
+            <p class="eyebrow">SUPERVISION RÉSEAU</p>
+            <h1>Journal d’activités</h1>
+            <p class="subtitle">Audit complet des actions et changements système.</p>
+        </div>
+        <div class="topbar-actions">
+            <div class="status-pill"><span class="pulse"></span> Audit trail</div>
+        </div>
+    </header>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Événements récents</h2>
+                <p>{{ activites|length }} entrées enregistrées</p>
+            </div>
+            <a class="btn-secondary"
+               href="{{ url_for('exporter_journal_csv', type=type_filtre, recherche=recherche) }}">
+                Exporter CSV
+            </a>
+        </div>
+
+        <form method="GET" action="{{ url_for('journal_activites') }}" class="incident-filters">
+            <label class="sr-only" for="journal-type">Type d’événement</label>
+            <select id="journal-type" name="type">
+                <option value="">Tous les types</option>
+                {% for type in types %}
+                <option value="{{ type.type_evenement }}" {% if type.type_evenement == type_filtre %}selected{% endif %}>
+                    {{ type.type_evenement }}
+                </option>
+                {% endfor %}
+            </select>
+            <label class="sr-only" for="journal-search">Rechercher dans le journal</label>
+            <input id="journal-search" type="search" name="recherche" value="{{ recherche }}"
+                   placeholder="Message, détail ou source">
+            <button class="btn-success" type="submit">Filtrer</button>
+            <a class="btn-secondary" href="{{ url_for('journal_activites') }}">Réinitialiser</a>
+        </form>
+
+        {% if activites %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Type</th>
+                        <th>Message</th>
+                        <th>Détails</th>
+                        <th>Source</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for activite in activites %}
+                    <tr>
+                        <td>{{ activite.date_evenement }}</td>
+                        <td>{{ activite.type_evenement }}</td>
+                        <td>{{ activite.message }}</td>
+                        <td>{{ activite.details or '—' }}</td>
+                        <td>{{ activite.source }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty">
+            <h3>Aucune activité enregistrée</h3>
+            <p>Le journal se remplira avec les événements du système.</p>
+        </div>
+        {% endif %}
+    </section>
+</main>
+</body>
+</html>

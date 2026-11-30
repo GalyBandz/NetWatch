@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ equipement["nom"] }} | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link active" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">▤ Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        Laboratoire réseau
+        <small>Mode démonstration</small>
+    </div>
+</aside>
+
+<main class="main">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <div class="flash-container">
+                {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    {% endwith %}
+
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">FICHE ÉQUIPEMENT</p>
+            <h1>{{ equipement["nom"] }}</h1>
+            <p class="subtitle">Détails de supervision et historique associé.</p>
+        </div>
+        <div class="mode-badge">● {{ equipement["mode"] }}</div>
+    </header>
+
+    <section class="equipment-facts" aria-label="Informations de l'équipement">
+        <article class="equipment-fact">
+            <h2>Adresse IP</h2>
+            <div class="equipment-value ip">{{ equipement["ip"] }}</div>
+        </article>
+        <article class="equipment-fact">
+            <h2>Type</h2>
+            <div class="equipment-value">{{ equipement["type"] }}</div>
+        </article>
+        <article class="equipment-fact">
+            <h2>VLAN / Réseau</h2>
+            <div class="equipment-value">{{ equipement["vlan"] }}</div>
+        </article>
+        <article class="equipment-fact">
+            <h2>État actuel</h2>
+            <div class="equipment-value">
+                {% if equipement["statut"] == "Disponible" %}
+                    <span class="status up">● Disponible</span>
+                {% elif equipement["statut"] == "En panne" %}
+                    <span class="status down">● En panne</span>
+                {% else %}
+                    <span class="status">{{ equipement["statut"] }}</span>
+                {% endif %}
+            </div>
+        </article>
+        <article class="equipment-fact">
+            <h2>Mode de supervision</h2>
+            <div class="equipment-value">{{ equipement["mode"] }}</div>
+        </article>
+        <article class="equipment-fact">
+            <h2>Dernière vérification</h2>
+            <div class="equipment-value equipment-value-small">
+                {{ equipement["derniere_verification"] or "Pas encore vérifié" }}
+            </div>
+        </article>
+        <article class="equipment-fact">
+            <h2>Incidents enregistrés</h2>
+            <div class="equipment-value">{{ total_incidents }}</div>
+        </article>
+        <article class="equipment-fact">
+            <h2>Incidents ouverts</h2>
+            <div class="equipment-value orange">{{ incidents_ouverts }}</div>
+        </article>
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Historique des incidents</h2>
+                <p>{{ total_incidents }} événement(s), du plus récent au plus ancien</p>
+            </div>
+            <a class="btn-secondary" href="{{ url_for('accueil') }}#equipements">
+                Retour aux équipements
+            </a>
+        </div>
+
+        {% if incidents %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Événement</th>
+                        <th>Niveau</th>
+                        <th>Statut</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for incident in incidents %}
+                    <tr>
+                        <td>{{ incident["date_creation"] }}</td>
+                        <td>{{ incident["message"] }}</td>
+                        <td>{{ incident["niveau"] }}</td>
+                        <td>
+                            {% if incident["statut"] == "Ouvert" %}
+                                <span class="status down">● Ouvert</span>
+                            {% else %}
+                                <span class="status up">● Résolu</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="equipment-history-empty">
+            Aucun incident enregistré pour cet équipement.
+        </div>
+        {% endif %}
+    </section>
+
+    <footer>NetWatch · Supervision réseau · Prototype pédagogique</footer>
+</main>
+</body>
+</html>

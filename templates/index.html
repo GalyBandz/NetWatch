@@ -1,0 +1,1039 @@
+
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NetWatch | Supervision réseau</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link active" href="/">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">▤ Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+    {% if session.get('role') == 'Admin' %}
+    <a class="nav-link" href="{{ url_for('gestion_utilisateurs') }}">👤 Utilisateurs</a>
+    {% endif %}
+
+    <div class="nav-user">
+        <span>{{ session.get('nom_complet') or session.get('nom_utilisateur', 'Utilisateur') }}</span>
+        <small>{{ session.get('role', 'Consultation') }}</small>
+    </div>
+    <a class="nav-link" href="{{ url_for('changer_mot_de_passe') }}">🔒 Mot de passe</a>
+    <form method="POST" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="nav-link nav-logout" type="submit">↩ Déconnexion</button>
+    </form>
+
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        Laboratoire réseau
+        <small>Mode démonstration</small>
+    </div>
+</aside>
+
+<main class="main">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+        <div class="flash-container">
+            {% for categorie, message in messages %}
+                <div class="flash-message {{ categorie }}">
+                    {{ message }}
+                </div>
+            {% endfor %}
+        </div>
+    {% endif %}
+{% endwith %}
+    <header class="topbar topbar-compact">
+        <div>
+            <p class="eyebrow">CENTRE DE SUPERVISION</p>
+            <h1>Tableau de bord</h1>
+            <p class="subtitle">Vue d’ensemble de votre infrastructure réseau en temps réel.</p>
+            <div class="last-refresh" id="last-refresh">
+                Dernière actualisation : {{ donnees_derniere_actualisation or '—' }}
+            </div>
+        </div>
+        <div class="topbar-actions">
+            <div class="status-pill"><span class="pulse"></span> Monitoring live</div>
+            <div class="clock-card">
+                <span>Heure système</span>
+                <strong id="live-clock">--:--:--</strong>
+            </div>
+        </div>
+    </header>
+
+    <section class="command-center">
+        <article class="hero-panel">
+            <div class="hero-copy">
+                <p class="eyebrow">CENTRE DE COMMANDES</p>
+                <h2>Surveillance intelligente de l’infrastructure</h2>
+                <p>
+                    Analyse en continu, priorisation des incidents, disponibilité des services et réponse rapide
+                    aux anomalies critiques du parc réseau.
+                </p>
+                <div class="hero-actions">
+                    <a class="btn-primary" href="#equipements">Voir les équipements</a>
+                    <a class="btn-secondary" href="{{ url_for('rapports') }}">Rapports détaillés</a>
+                </div>
+            </div>
+            <div class="hero-metrics">
+                <div class="score-card">
+                    <span class="mini-label">Indice de santé</span>
+                    <strong id="health-score">--</strong>
+                    <small id="health-status">État stable</small>
+                </div>
+                <div class="mini-data">
+                    <div>
+                        <span>Disponibilité 7j</span>
+                        <strong>{{ disponibilite_7j }}%</strong>
+                    </div>
+                    <div>
+                        <span>Incidents ouverts</span>
+                        <strong>{{ incidents_ouverts }}</strong>
+                    </div>
+                    <div>
+                        <span>Notifications</span>
+                        <strong>{{ notifications_non_lues }}</strong>
+                    </div>
+                </div>
+            </div>
+        </article>
+    </section>
+
+    <section class="quick-actions-panel">
+        <div class="panel-heading compact-heading">
+            <div>
+                <h2>Actions rapides opérateur</h2>
+                <p>Réponses immédiates et routines de supervision</p>
+            </div>
+        </div>
+        <div class="quick-actions-grid">
+            <form method="POST" action="{{ url_for('verifier_reseau') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="action-btn action-primary">Vérification réseau</button>
+            </form>
+            <form method="POST" action="{{ url_for('alerte_rapide') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="action-btn action-warning">Alerte rapide</button>
+            </form>
+            <form method="POST" action="{{ url_for('escalade_automatique') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="action-btn action-primary">Escalade auto</button>
+            </form>
+            <form method="POST" action="{{ url_for('marquer_toutes_notifications_lues') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="action-btn action-success">Valider alertes</button>
+            </form>
+            <a href="{{ url_for('rapports') }}" class="action-btn action-neutral">Rapports avancés</a>
+        </div>
+    </section>
+
+    <section class="operation-modules">
+        <article class="module-card module-main">
+            <div class="module-head">
+                <div>
+                    <span class="eyebrow small">SLA / disponibilité</span>
+                    <h3>Performance réseau</h3>
+                </div>
+                <span class="metric-pill primary">{{ sla_7j }}%</span>
+            </div>
+            <div class="metric-row">
+                <span>Disponibilité 7 jours</span>
+                <strong>{{ disponibilite_7j }}%</strong>
+            </div>
+            <div class="progress-inline">
+                <span style="width: {{ disponibilite_7j }}%"></span>
+            </div>
+            <div class="metric-row muted-row">
+                <span>Vigilance opérationnelle</span>
+                <strong>{{ vigilance }}%</strong>
+            </div>
+        </article>
+
+        <article class="module-card">
+            <div class="module-head">
+                <div>
+                    <span class="eyebrow small">Temps moyen</span>
+                    <h3>MTTR estimé</h3>
+                </div>
+                <span class="metric-pill warning">{{ mttr_estime }} min</span>
+            </div>
+            <div class="mini-stack">
+                <div><span>Traitement</span><strong>{{ incidents_ouverts }} incidents</strong></div>
+                <div><span>Rétablissement</span><strong>{{ total_retablissements }} actions</strong></div>
+            </div>
+        </article>
+
+        <article class="module-card">
+            <div class="module-head">
+                <div>
+                    <span class="eyebrow small">Santé des services</span>
+                    <h3>Flux critiques</h3>
+                </div>
+                <span class="metric-pill success">Stable</span>
+            </div>
+            {% for service in service_health %}
+            <div class="service-line">
+                <div class="service-copy">
+                    <span>{{ service.nom }}</span>
+                    <small>{{ service.etat }}</small>
+                </div>
+                <div class="service-bar"><span class="{{ service.couleur }}" style="width: {{ service.charge }}%"></span></div>
+                <strong>{{ service.charge }}%</strong>
+            </div>
+            {% endfor %}
+        </article>
+
+        <article class="module-card">
+            <div class="module-head">
+                <div>
+                    <span class="eyebrow small">Automatisations</span>
+                    <h3>Routines actives</h3>
+                </div>
+                <span class="metric-pill neutral">{{ automations|length }}</span>
+            </div>
+            <div class="signal-list">
+                {% for automation in automations %}
+                <div class="signal-item">
+                    <div>
+                        <strong>{{ automation.nom }}</strong>
+                        <small>{{ automation.priorite }}</small>
+                    </div>
+                    <span class="signal-state {{ automation.etat.lower()|replace(' ', '-') }}">{{ automation.etat }}</span>
+                </div>
+                {% endfor %}
+            </div>
+        </article>
+    </section>
+
+    <section class="stats">
+        <article class="stat-card">
+            <p>Équipements surveillés</p>
+            <h2 id="stat-total">{{ total }}</h2>
+            <span>Inventaire enregistré</span>
+        </article>
+        <article class="stat-card">
+            <p>Disponibles</p>
+            <h2 id="stat-disponibles" class="green">{{ disponibles }}</h2>
+            <span>État enregistré</span>
+        </article>
+        <article class="stat-card">
+            <p>En panne</p>
+            <h2 id="stat-en-panne" class="red">{{ en_panne }}</h2>
+            <span>Pannes simulées</span>
+        </article>
+        <article class="stat-card">
+            <p>Incidents ouverts</p>
+            <h2 id="stat-incidents-ouverts" class="orange">{{ incidents_ouverts }}</h2>
+            <span>À examiner</span>
+        </article>
+    </section>
+
+    <section class="stats">
+        <article class="stat-card">
+            <p>Pannes détectées automatiquement</p>
+            <h2 id="stat-pannes" class="red">{{ total_pannes }}</h2>
+            <span>Changements d’état confirmés</span>
+        </article>
+        <article class="stat-card">
+            <p>Rétablissements</p>
+            <h2 id="stat-retablissements" class="green">{{ total_retablissements }}</h2>
+            <span>Incidents automatiques résolus</span>
+        </article>
+        <article class="stat-card">
+            <p>Incidents critiques ouverts</p>
+            <h2 id="stat-incidents-critiques" class="orange">{{ incidents_critiques_ouverts }}</h2>
+            <span>À examiner</span>
+        </article>
+        <article class="stat-card">
+            <p>Notifications non lues</p>
+            <h2 id="stat-notifications">{{ notifications_non_lues }}</h2>
+            <span>À consulter</span>
+        </article>
+    </section>
+
+    <section class="operations-grid">
+        <article class="panel">
+            <div class="panel-heading">
+                <div>
+                    <h2>Alerting temps réel</h2>
+                    <p>Flux opérationnel et escalades actives</p>
+                </div>
+            </div>
+            <div class="alert-stream" id="alert-stream"></div>
+        </article>
+
+        <article class="panel">
+            <div class="panel-heading">
+                <div>
+                    <h2>SLA par service</h2>
+                    <p>Disponibilité ciblée par fonction</p>
+                </div>
+            </div>
+            <div class="sla-list" id="sla-list"></div>
+        </article>
+    </section>
+
+    <section class="panel operation-center-panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Centre d'alerte réseau</h2>
+                <p>Vue par site / segment et priorisation des incidents</p>
+            </div>
+            <div class="alert-filters" aria-label="Filtres d'alertes">
+                <button class="filter-btn active" data-filter="tous" type="button">Tous</button>
+                <button class="filter-btn" data-filter="Critique" type="button">Critique</button>
+                <button class="filter-btn" data-filter="Avertissement" type="button">Avertissement</button>
+                <button class="filter-btn" data-filter="Information" type="button">Information</button>
+            </div>
+        </div>
+        <div class="site-grid" id="site-grid"></div>
+    </section>
+
+    <section class="operations-grid advanced-ops-grid">
+        <article class="panel">
+            <div class="panel-heading">
+                <div>
+                    <h2>Matrice de risque réseau</h2>
+                    <p>Impact des services et actions recommandées</p>
+                </div>
+            </div>
+            <div class="risk-list">
+                {% for risque in risk_matrix %}
+                <div class="risk-item">
+                    <div class="risk-header">
+                        <strong>{{ risque.service }}</strong>
+                        <span class="risk-score">{{ risque.score }}%</span>
+                    </div>
+                    <small>{{ risque.impact }}</small>
+                    <p>{{ risque.description }}</p>
+                    <div class="risk-action">{{ risque.action }}</div>
+                </div>
+                {% endfor %}
+            </div>
+        </article>
+
+        <article class="panel">
+            <div class="panel-heading">
+                <div>
+                    <h2>Plan de maintenance</h2>
+                    <p>Calendrier applicatif et change windows</p>
+                </div>
+            </div>
+            <div class="maintenance-list">
+                {% for item in maintenance_plan %}
+                <div class="maintenance-item">
+                    <div class="maintenance-top">
+                        <strong>{{ item.nom }}</strong>
+                        <span class="maintenance-status {{ item.statut|lower|replace(' ', '-') }}">{{ item.statut }}</span>
+                    </div>
+                    <small>{{ item.quand }}</small>
+                    <p>{{ item.description }}</p>
+                </div>
+                {% endfor %}
+            </div>
+        </article>
+    </section>
+
+    <section class="panel recommendation-panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Recommandations opérationnelles</h2>
+                <p>Priorités de demain et actions de correction</p>
+            </div>
+        </div>
+        <ul class="recommendation-list">
+            {% for recommandation in recommendations %}
+            <li>{{ recommandation }}</li>
+            {% endfor %}
+        </ul>
+    </section>
+
+    <section class="operations-grid advanced-ops-grid">
+        <article class="panel">
+            <div class="panel-heading">
+                <div>
+                    <h2>Timeline d’incidents</h2>
+                    <p>Chronologie du centre de commandement</p>
+                </div>
+            </div>
+            <div class="timeline-list">
+                {% for event in incident_timeline %}
+                <div class="timeline-item">
+                    <span class="timeline-hour">{{ event.heure }}</span>
+                    <div class="timeline-content">
+                        <div class="timeline-head">
+                            <strong>{{ event.service }}</strong>
+                            <span class="timeline-level {{ event.niveau|lower }}">{{ event.niveau }}</span>
+                        </div>
+                        <p>{{ event.message }}</p>
+                        <small>{{ event.action }}</small>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+        </article>
+
+        <article class="panel">
+            <div class="panel-heading">
+                <div>
+                    <h2>File d’actions</h2>
+                    <p>Priorités de l’équipe d’exploitation</p>
+                </div>
+            </div>
+            <div class="queue-list">
+                {% for task in action_queue %}
+                <div class="queue-item">
+                    <div class="queue-head">
+                        <strong>{{ task.nom }}</strong>
+                        <span class="queue-priority {{ task.priorite|lower }}">{{ task.priorite }}</span>
+                    </div>
+                    <small>{{ task.statut }}</small>
+                </div>
+                {% endfor %}
+            </div>
+        </article>
+    </section>
+
+    <section class="dashboard-charts" aria-label="Statistiques de supervision">
+        <article class="chart-card">
+            <h2>État des équipements</h2>
+            <div class="chart-container">
+                <canvas id="statutChart" role="img"
+                        aria-label="Répartition des équipements par état"></canvas>
+            </div>
+        </article>
+        <article class="chart-card">
+            <h2>Incidents par niveau</h2>
+            <div class="chart-container">
+                <canvas id="incidentChart" role="img"
+                        aria-label="Répartition des incidents par niveau"></canvas>
+            </div>
+        </article>
+        <article class="chart-card">
+            <h2>Évolution des pannes et rétablissements</h2>
+            <div class="chart-container">
+                <canvas id="evolutionChart" role="img"
+                        aria-label="Évolution des pannes et rétablissements par jour"></canvas>
+            </div>
+        </article>
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Dernières pannes et derniers rétablissements</h2>
+                <p>Les 10 derniers changements d’état confirmés</p>
+            </div>
+            <span class="count" id="event-count">{{ evenements_recents|length }} activités</span>
+        </div>
+
+        {% if evenements_recents %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Équipement</th>
+                        <th>Événement</th>
+                        <th>Description</th>
+                    </tr>
+                </thead>
+                <tbody id="recent-events-body">
+                    {% for evenement in evenements_recents %}
+                    <tr>
+                        <td>{{ evenement["date_evenement"] }}</td>
+                        <td>{{ evenement["equipement_nom"] }}</td>
+                        <td>{{ evenement["type_evenement"] }}</td>
+                        <td>{{ evenement["description"] }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="empty-state">
+            <p>Aucune activité enregistrée.</p>
+        </div>
+        {% endif %}
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Dernières notifications</h2>
+                <p id="notifications-count-label">{{ notifications_non_lues }} notification(s) non lue(s)</p>
+            </div>
+            <a class="btn-secondary" href="{{ url_for('notifications') }}">
+                Toutes les notifications
+            </a>
+        </div>
+
+        {% if notifications_recentes %}
+        <div class="notification-list" id="notification-list">
+            {% for notification in notifications_recentes %}
+            <article class="notification-item">
+                <div>
+                    <strong>{{ notification["titre"] }}</strong>
+                    <p>{{ notification["message"] }}</p>
+                    <small>{{ notification["equipement_nom"] }} · {{ notification["date_creation"] }}</small>
+                </div>
+                <span class="status {% if notification['lu'] %}up{% else %}down{% endif %}">
+                    {% if notification["lu"] %}Lue{% else %}Non lue{% endif %}
+                </span>
+            </article>
+            {% endfor %}
+        </div>
+        {% else %}
+        <div class="empty-state">
+            <p>Aucune notification enregistrée.</p>
+        </div>
+        {% endif %}
+    </section>
+
+    <section class="panel" id="equipements">
+       <div class="panel-heading">
+    <div>
+        <h2>Équipements réseau</h2>
+        <p>Inventaire des équipements du laboratoire</p>
+    </div>
+
+    <div class="panel-actions">
+        <span class="count">{{ total }} équipements</span>
+        <a class="btn-secondary" href="{{ url_for('gestion_equipements') }}">
+            Liste complète
+        </a>
+
+        {% if session.get('role') in ['Admin', 'Technicien'] %}
+        <form method="POST" action="{{ url_for('verifier_reseau') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn-success" type="submit">
+                Vérifier le réseau
+            </button>
+        </form>
+        {% endif %}
+    </div>
+</div>
+
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Équipement</th>
+                        <th>Adresse IP</th>
+                        <th>Type</th>
+                        <th>Zone / VLAN</th>
+                        <th>État</th>
+                        <th>Actions de démonstration</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for eq in equipements %}
+                    <tr>
+                        <td>
+                            <a class="equipment-link"
+                               href="{{ url_for('detail_equipement', equipement_id=eq.id) }}">
+                                <strong>{{ eq.nom }}</strong>
+                            </a>
+                        </td>
+                        <td class="ip">{{ eq.ip }}</td>
+                        <td>{{ eq.type }}</td>
+                        <td>{{ eq.vlan }}</td>
+                        <td>
+                            {% if eq.statut == 'Disponible' %}
+                                <span class="status up">● Disponible</span>
+                            {% else %}
+                                <span class="status down">● En panne</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            {% if session.get('role') in ['Admin', 'Technicien'] %}
+                            {% if eq.statut == 'Disponible' %}
+                            <form method="POST" action="{{ url_for('simuler_panne', identifiant=eq.id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn-danger" type="submit">Simuler panne</button>
+                            </form>
+                            {% else %}
+                            <form method="POST" action="{{ url_for('retablir_equipement', identifiant=eq.id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn-success" type="submit">Rétablir</button>
+                            </form>
+                            {% endif %}
+                            <form method="POST" action="{{ url_for('test_detection', equipement_id=eq.id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn-danger" type="submit">
+                                    Tester la détection automatique
+                                </button>
+                            </form>
+                            <form method="POST" action="{{ url_for('test_retablissement', equipement_id=eq.id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn-success" type="submit">
+                                    Tester le rétablissement
+                                </button>
+                            </form>
+                            {% else %}
+                            <span class="status up">Lecture seule</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <p class="notice">Les adresses et états initiaux sont des données de démonstration. Ils ne prouvent pas une connectivité réelle.</p>
+    </section>
+
+    <section class="panel" id="incidents">
+        <div class="panel-heading">
+            <div>
+                <h2>Journal des incidents</h2>
+                <p>Recherche et suivi des événements réseau</p>
+            </div>
+        </div>
+
+        <form method="GET" action="{{ url_for('accueil') }}#incidents"
+              class="incident-filters">
+            <label class="sr-only" for="incident-search">
+                Rechercher un équipement ou un événement
+            </label>
+            <input
+                id="incident-search"
+                type="search"
+                name="recherche"
+                placeholder="Rechercher un équipement ou un événement"
+                value="{{ recherche }}"
+            >
+            <select name="statut" aria-label="Filtrer par statut">
+                <option value="">Tous les statuts</option>
+                <option value="Ouvert" {% if statut_filtre == 'Ouvert' %}selected{% endif %}>
+                    Ouverts
+                </option>
+                <option value="Résolu" {% if statut_filtre == 'Résolu' %}selected{% endif %}>
+                    Résolus
+                </option>
+            </select>
+            <button class="btn-success" type="submit">Filtrer</button>
+            <a class="btn-secondary" href="{{ url_for('accueil') }}#incidents">
+                Réinitialiser
+            </a>
+        </form>
+
+        {% if incidents %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Équipement</th>
+                        <th>Événement</th>
+                        <th>Niveau</th>
+                        <th>Traitement</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for incident in incidents %}
+                    <tr>
+                        <td>{{ incident.date_creation }}</td>
+                        <td><strong>{{ incident.equipement }}</strong></td>
+                        <td>{{ incident.message }}</td>
+                        <td>{{ incident.niveau }}</td>
+                        <td>
+                            {% if incident.statut == 'Ouvert' %}
+                                <span class="status down">● Ouvert</span>
+                                {% if session.get('role') in ['Admin', 'Technicien'] %}
+                                    <form method="POST"
+                                          action="{{ url_for('resoudre_incident', incident_id=incident.id) }}">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                        <button class="btn-success" type="submit">
+                                            Marquer résolu
+                                        </button>
+                                    </form>
+                                {% endif %}
+                            {% else %}
+                                <span class="status up">● Résolu</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="empty-state">
+            <div class="empty-icon">✓</div>
+            <h3>Aucun incident correspondant</h3>
+            <p>Modifie les critères ou réinitialise la recherche.</p>
+        </div>
+        {% endif %}
+    </section>
+
+    <footer>NetWatch · Projet de supervision réseau · Prototype pédagogique</footer>
+</main>
+
+<script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
+<script>
+    const couleursStatuts = {
+        "Disponible": "#13875e",
+        "En panne": "#c43d4b"
+    };
+    const couleursNiveaux = {
+        "Critique": "#c43d4b",
+        "Avertissement": "#b86b10",
+        "Information": "#4776b8"
+    };
+
+    const statutsChart = new Chart(document.getElementById("statutChart"), {
+        type: "doughnut",
+        data: {
+            labels: [],
+            datasets: [{
+                data: [],
+                backgroundColor: [],
+                borderWidth: 0
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { position: "bottom" }
+            }
+        }
+    });
+
+    const incidentsChart = new Chart(document.getElementById("incidentChart"), {
+        type: "bar",
+        data: {
+            labels: [],
+            datasets: [{
+                label: "Nombre d'incidents",
+                data: [],
+                backgroundColor: [],
+                borderRadius: 6
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            scales: {
+                y: {
+                    beginAtZero: true,
+                    ticks: { precision: 0 }
+                }
+            }
+        }
+    });
+
+    const evolutionChart = new Chart(document.getElementById("evolutionChart"), {
+        type: "line",
+        data: {
+            labels: [],
+            datasets: [
+                {
+                    label: "Pannes",
+                    data: [],
+                    borderColor: "#c43d4b",
+                    backgroundColor: "#c43d4b",
+                    tension: 0.3
+                },
+                {
+                    label: "Rétablissements",
+                    data: [],
+                    borderColor: "#13875e",
+                    backgroundColor: "#13875e",
+                    tension: 0.3
+                }
+            ]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            scales: {
+                y: {
+                    beginAtZero: true,
+                    ticks: { precision: 0 }
+                }
+            }
+        }
+    });
+
+    function updateCharts(data) {
+        const statuts = data.repartition_statuts || [];
+        const incidents = data.repartition_incidents || [];
+        const evolution = data.evolution_evenements || [];
+
+        statutsChart.data.labels = statuts.map(item => item.statut);
+        statutsChart.data.datasets[0].data = statuts.map(item => item.total);
+        statutsChart.data.datasets[0].backgroundColor = statuts.map(item =>
+            couleursStatuts[item.statut] || "#718096"
+        );
+        statutsChart.update();
+
+        incidentsChart.data.labels = incidents.map(item => item.niveau);
+        incidentsChart.data.datasets[0].data = incidents.map(item => item.total);
+        incidentsChart.data.datasets[0].backgroundColor = incidents.map(item =>
+            couleursNiveaux[item.niveau] || "#718096"
+        );
+        incidentsChart.update();
+
+        evolutionChart.data.labels = evolution.map(item => item.jour);
+        evolutionChart.data.datasets[0].data = evolution.map(item => item.pannes);
+        evolutionChart.data.datasets[1].data = evolution.map(item => item.retablissements);
+        evolutionChart.update();
+    }
+
+    function renderRecentEvents(items) {
+        const body = document.getElementById("recent-events-body");
+        if (!body) return;
+
+        if (!items.length) {
+            body.innerHTML = `
+                <tr>
+                    <td colspan="4">Aucune activité enregistrée.</td>
+                </tr>
+            `;
+            document.getElementById("event-count").textContent = "0 activité";
+            return;
+        }
+
+        body.innerHTML = items.map(item => `
+            <tr>
+                <td>${item.date_evenement || "—"}</td>
+                <td>${item.equipement_nom || "—"}</td>
+                <td>${item.type_evenement || "—"}</td>
+                <td>${item.description || "—"}</td>
+            </tr>
+        `).join("");
+
+        document.getElementById("event-count").textContent = `${items.length} activité${items.length > 1 ? 's' : ''}`;
+    }
+
+    function renderNotifications(items) {
+        const list = document.getElementById("notification-list");
+        const label = document.getElementById("notifications-count-label");
+        if (!list || !label) return;
+
+        const unread = items.filter(item => item.lu === 0 || item.lu === false).length;
+        label.textContent = `${unread} notification(s) non lue(s)`;
+
+        if (!items.length) {
+            list.innerHTML = `<div class="empty-state"><p>Aucune notification enregistrée.</p></div>`;
+            return;
+        }
+
+        list.innerHTML = items.map(item => `
+            <article class="notification-item">
+                <div>
+                    <strong>${item.titre || "Notification"}</strong>
+                    <p>${item.message || ""}</p>
+                    <small>${item.equipement_nom || "Système"} · ${item.date_creation || "—"}</small>
+                </div>
+                <span class="status ${item.lu ? 'up' : 'down'}">
+                    ${item.lu ? 'Lue' : 'Non lue'}
+                </span>
+            </article>
+        `).join("");
+    }
+
+    function renderAlertStream(items) {
+        const stream = document.getElementById("alert-stream");
+        if (!stream) return;
+
+        if (!items || !items.length) {
+            stream.innerHTML = '<div class="empty-state"><p>Aucune alerte active.</p></div>';
+            return;
+        }
+
+        stream.innerHTML = items.map(item => `
+            <div class="alert-row ${item.niveau.toLowerCase()}">
+                <div>
+                    <strong>${item.service || 'Service'}</strong>
+                    <small>${item.message || ''}</small>
+                </div>
+                <div class="alert-meta">
+                    <span class="alert-level ${item.niveau.toLowerCase()}">${item.niveau}</span>
+                    <span class="alert-state">${item.etat || 'Normal'}</span>
+                </div>
+            </div>
+        `).join('');
+    }
+
+    function renderSlaList(items) {
+        const list = document.getElementById("sla-list");
+        if (!list) return;
+
+        if (!items || !items.length) {
+            list.innerHTML = '<div class="empty-state"><p>Aucun SLA disponible.</p></div>';
+            return;
+        }
+
+        list.innerHTML = items.map(item => `
+            <div class="sla-row">
+                <div class="sla-header">
+                    <strong>${item.service || 'Service'}</strong>
+                    <span>${Math.round(Number(item.sla || 0))}%</span>
+                </div>
+                <div class="progress-bar compact"><div style="width:${Math.max(0, Math.min(100, Number(item.sla || 0)))}%"></div></div>
+                <small>${item.statut || 'Stable'}</small>
+            </div>
+        `).join('');
+    }
+
+    function renderSiteCards(items, filter = 'tous') {
+        const grid = document.getElementById('site-grid');
+        if (!grid) return;
+
+        const filtered = !items ? [] : items.filter(item => {
+            if (filter === 'tous') return true;
+            return (item.priority || item.state || 'Information') === filter;
+        });
+
+        if (!filtered.length) {
+            grid.innerHTML = '<div class="empty-state"><p>Aucune zone ne correspond au filtre.</p></div>';
+            return;
+        }
+
+        grid.innerHTML = filtered.map(item => `
+            <article class="site-card ${String(item.priority || 'Information').toLowerCase()}">
+                <div class="site-header">
+                    <div>
+                        <span class="site-label">Site / VLAN</span>
+                        <h3>${item.site || 'Inconnu'}</h3>
+                    </div>
+                    <span class="site-pill ${String(item.priority || 'Information').toLowerCase()}">${item.priority || 'Information'}</span>
+                </div>
+                <div class="site-metrics">
+                    <div>
+                        <span>Équipements</span>
+                        <strong>${item.total || 0}</strong>
+                    </div>
+                    <div>
+                        <span>Pannes</span>
+                        <strong>${item.pannes || 0}</strong>
+                    </div>
+                    <div>
+                        <span>Disponibles</span>
+                        <strong>${item.disponibles || 0}</strong>
+                    </div>
+                </div>
+                <div class="site-foot">
+                    <small>${item.state || 'Monitoring'}</small>
+                    <button type="button">Action</button>
+                </div>
+            </article>
+        `).join('');
+    }
+
+    function updateHealthScore(data) {
+        const total = Number(data.total || 0);
+        const enPanne = Number(data.en_panne || 0);
+        const incidents = Number(data.incidents_ouverts || 0);
+        const score = total > 0 ? Math.max(0, Math.min(100, Math.round(((total - enPanne - Math.min(incidents, total)) / total) * 100))) : 100;
+
+        const healthScore = document.getElementById("health-score");
+        const healthStatus = document.getElementById("health-status");
+        if (healthScore) {
+            healthScore.textContent = `${score}%`;
+        }
+        if (healthStatus) {
+            if (score >= 90) {
+                healthStatus.textContent = "État stable";
+            } else if (score >= 75) {
+                healthStatus.textContent = "Surveillance active";
+            } else if (score >= 60) {
+                healthStatus.textContent = "Attention requise";
+            } else {
+                healthStatus.textContent = "Intervention prioritaire";
+            }
+        }
+    }
+
+    function updateStats(data) {
+        document.getElementById("stat-total").textContent = data.total ?? 0;
+        document.getElementById("stat-disponibles").textContent = data.disponibles ?? 0;
+        document.getElementById("stat-en-panne").textContent = data.en_panne ?? 0;
+        document.getElementById("stat-incidents-ouverts").textContent = data.incidents_ouverts ?? 0;
+        document.getElementById("stat-pannes").textContent = data.total_pannes ?? 0;
+        document.getElementById("stat-retablissements").textContent = data.total_retablissements ?? 0;
+        document.getElementById("stat-incidents-critiques").textContent = data.incidents_critiques_ouverts ?? 0;
+        document.getElementById("stat-notifications").textContent = data.notifications_non_lues ?? 0;
+        document.getElementById("last-refresh").textContent = `Dernière actualisation : ${data.derniere_actualisation || "—"}`;
+        updateHealthScore(data);
+        updateCharts(data);
+        renderRecentEvents(data.evenements_recents || []);
+        renderNotifications(data.notifications_recentes || []);
+        renderAlertStream(data.alertes_rapides || []);
+        renderSlaList(data.sla_par_service || []);
+        const activeFilter = document.querySelector('.filter-btn.active')?.dataset.filter || 'tous';
+        renderSiteCards(data.site_cards || [], activeFilter);
+    }
+
+    function updateClock() {
+        const clock = document.getElementById("live-clock");
+        if (!clock) return;
+        const now = new Date();
+        clock.textContent = now.toLocaleTimeString("fr-FR", { hour12: false });
+    }
+
+    function chargerTableauDeBord() {
+        fetch("{{ url_for('api_tableau_de_bord') }}")
+            .then(response => {
+                if (!response.ok) {
+                    throw new Error("Erreur API");
+                }
+                return response.json();
+            })
+            .then(data => updateStats(data))
+            .catch(() => {
+                const lastRefresh = document.getElementById("last-refresh");
+                if (lastRefresh) {
+                    lastRefresh.textContent = "Dernière actualisation : impossible de contacter l'API";
+                }
+            });
+    }
+
+    const initialData = {
+        total: {{ total }},
+        disponibles: {{ disponibles }},
+        en_panne: {{ en_panne }},
+        incidents_ouverts: {{ incidents_ouverts }},
+        total_pannes: {{ total_pannes }},
+        total_retablissements: {{ total_retablissements }},
+        incidents_critiques_ouverts: {{ incidents_critiques_ouverts }},
+        notifications_non_lues: {{ notifications_non_lues }},
+        repartition_statuts: {{ repartition_statuts | tojson }},
+        repartition_incidents: {{ repartition_incidents | tojson }},
+        evolution_evenements: {{ evolution_evenements | tojson }},
+        evenements_recents: {{ evenements_recents | tojson }},
+        notifications_recentes: {{ notifications_recentes | tojson }},
+        alertes_rapides: {{ alertes_rapides | tojson }},
+        sla_par_service: {{ sla_par_service | tojson }},
+        site_cards: {{ site_cards | tojson }},
+        derniere_actualisation: "{{ donnees_derniere_actualisation }}"
+    };
+
+    document.querySelectorAll('.filter-btn').forEach(button => {
+        button.addEventListener('click', () => {
+            document.querySelectorAll('.filter-btn').forEach(btn => btn.classList.remove('active'));
+            button.classList.add('active');
+            const filter = button.dataset.filter || 'tous';
+            renderSiteCards(initialData.site_cards || [], filter);
+        });
+    });
+
+    updateStats(initialData);
+    updateClock();
+    setInterval(updateClock, 1000);
+    setInterval(chargerTableauDeBord, 10000);
+</script>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

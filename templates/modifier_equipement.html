@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Modifier {{ equipement["nom"] }} | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link active" href="{{ url_for('liste_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">▤ Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        Laboratoire réseau
+        <small>Mode démonstration</small>
+    </div>
+</aside>
+
+<main class="main incident-page">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <div class="flash-container" role="status">
+                {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    {% endwith %}
+
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">INVENTAIRE RÉSEAU</p>
+            <h1>Modifier {{ equipement["nom"] }}</h1>
+            <p class="subtitle">L'état de supervision et l'historique seront conservés.</p>
+        </div>
+        <div class="mode-badge">● {{ equipement["mode"] }}</div>
+    </header>
+
+    <section class="panel equipment-form-panel">
+        <form method="POST"
+              action="{{ url_for('modifier_equipement', equipement_id=equipement['id']) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="equipment-form-grid">
+                <div class="field">
+                    <label for="nom">Nom de l'équipement *</label>
+                    <input id="nom" name="nom" type="text" maxlength="100"
+                           required value="{{ valeurs.nom }}">
+                </div>
+                <div class="field">
+                    <label for="type">Type *</label>
+                    <select id="type" name="type" required>
+                        {% for type_item in types %}
+                        <option value="{{ type_item }}" {% if valeurs.type == type_item %}selected{% endif %}>
+                            {{ type_item }}
+                        </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="ip">Adresse IP *</label>
+                    <input id="ip" name="ip" type="text" inputmode="url"
+                           required value="{{ valeurs.ip }}">
+                </div>
+                <div class="field">
+                    <label for="vlan">VLAN ou réseau *</label>
+                    <select id="vlan" name="vlan" required>
+                        {% for vlan_item in vlans %}
+                        <option value="{{ vlan_item }}" {% if valeurs.vlan == vlan_item %}selected{% endif %}>
+                            {{ vlan_item }}
+                        </option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+
+            <p class="notice equipment-form-note">
+                Les changements de nom sont répercutés sur les incidents liés.
+                L'état et le mode de supervision actuels ne sont pas modifiés.
+            </p>
+
+            <div class="equipment-form-actions">
+                <button class="btn-success" type="submit">Enregistrer les modifications</button>
+                <a class="btn-secondary" href="{{ url_for('liste_equipements') }}">Annuler</a>
+            </div>
+        </form>
+    </section>
+
+    <footer>NetWatch · Inventaire réseau · Prototype pédagogique</footer>
+</main>
+</body>
+</html>

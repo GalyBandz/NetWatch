@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.venv/
+venv/
+ENV/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+
+# Local databases and backups may contain real users and operational data
+*.db
+*.sqlite
+*.sqlite3
+sauvegardes/
+
+# Logs and editor/OS files
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

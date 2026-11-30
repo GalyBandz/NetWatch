@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Historique de supervision | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link active" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">▤ Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        Laboratoire réseau
+        <small>Mode démonstration</small>
+    </div>
+</aside>
+
+<main class="main incident-page">
+    <header class="topbar topbar-compact">
+        <div>
+            <p class="eyebrow">SUPERVISION RÉSEAU</p>
+            <h1>Historique de supervision</h1>
+            <p class="subtitle">Les 200 dernières vérifications enregistrées.</p>
+        </div>
+        <div class="topbar-actions">
+            <div class="status-pill"><span class="pulse"></span> Journal actif</div>
+            <div class="clock-card">
+                <span>Vérifications</span>
+                <strong>{{ verifications|length }}</strong>
+            </div>
+        </div>
+    </header>
+
+    <section class="page-insights">
+        <article class="insight-item">
+            <span class="mini-label">Dernière vérif.</span>
+            <strong>{{ verifications[0]['date_verification'] if verifications else '—' }}</strong>
+            <small>dernier contrôle</small>
+        </article>
+        <article class="insight-item">
+            <span class="mini-label">Disponibilité</span>
+            <strong>{{ verifications | selectattr('resultat', 'equalto', 'Disponible') | list | length }}</strong>
+            <small>réponses réussies</small>
+        </article>
+        <article class="insight-item">
+            <span class="mini-label">Anomalies</span>
+            <strong>{{ verifications | selectattr('resultat', 'equalto', 'Non disponible') | list | length }}</strong>
+            <small>échecs détectés</small>
+        </article>
+    </section>
+
+    {% if disponibilite_historique %}
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Disponibilité sur 7 jours</h2>
+                <p>Suivi de la disponibilité par journée</p>
+            </div>
+        </div>
+        <div class="history-list">
+            {% for item in disponibilite_historique %}
+            <div class="history-row">
+                <span>{{ item['jour'] }}</span>
+                <div class="progress-bar"><div style="width: {{ item['pourcentage'] }}%"></div></div>
+                <strong>{{ item['pourcentage'] }}%</strong>
+            </div>
+            {% endfor %}
+        </div>
+    </section>
+    {% endif %}
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Vérifications</h2>
+                <p>Résultats et modes de supervision consignés par NetWatch</p>
+            </div>
+        </div>
+
+        {% if verifications %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Équipement</th>
+                        <th>Adresse IP</th>
+                        <th>Résultat</th>
+                        <th>Mode</th>
+                        <th>Détail</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for verification in verifications %}
+                    <tr>
+                        <td>{{ verification["date_verification"] }}</td>
+                        <td><strong>{{ verification["equipement_nom"] }}</strong></td>
+                        <td class="ip">{{ verification["adresse_ip"] }}</td>
+                        <td>{{ verification["resultat"] }}</td>
+                        <td>{{ verification["mode"] }}</td>
+                        <td>{{ verification["detail"] or "—" }}</td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty">
+            <h3>Aucune vérification enregistrée</h3>
+            <p>L’historique apparaîtra lorsque des résultats seront consignés.</p>
+        </div>
+        {% endif %}
+    </section>
+
+    <footer>NetWatch · Historique de supervision · Prototype pédagogique</footer>
+</main>
+</body>
+</html>

@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Utilisateurs | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">🔧 Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+    <a class="nav-link active" href="{{ url_for('gestion_utilisateurs') }}">👤 Utilisateurs</a>
+
+    <div class="nav-user">
+        <span>{{ session.get('nom_complet') or session.get('nom_utilisateur', 'Utilisateur') }}</span>
+        <small>{{ session.get('role', 'Consultation') }}</small>
+    </div>
+    <a class="nav-link" href="{{ url_for('changer_mot_de_passe') }}">🔒 Mot de passe</a>
+    <form method="POST" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="nav-link nav-logout" type="submit">↩ Déconnexion</button>
+    </form>
+</aside>
+
+<main class="main">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <div class="flash-container">
+                {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    {% endwith %}
+
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">SÉCURITÉ</p>
+            <h1>Gestion des utilisateurs</h1>
+            <p class="subtitle">Administration des accès et des rôles NetWatch.</p>
+        </div>
+        <div class="mode-badge">Administrateur</div>
+    </header>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Créer un compte</h2>
+                <p>Définir un identifiant, un rôle et un mot de passe.</p>
+            </div>
+        </div>
+
+        <form method="POST" class="user-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <div class="field-grid">
+                <div class="field">
+                    <label for="nom_utilisateur">Identifiant</label>
+                    <input id="nom_utilisateur" type="text" name="nom_utilisateur" required>
+                </div>
+                <div class="field">
+                    <label for="nom_complet">Nom complet</label>
+                    <input id="nom_complet" type="text" name="nom_complet" required>
+                </div>
+                <div class="field">
+                    <label for="role">Rôle</label>
+                    <select id="role" name="role">
+                        <option value="Admin">Admin</option>
+                        <option value="Technicien">Technicien</option>
+                        <option value="Consultation">Consultation</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="mot_de_passe">Mot de passe temporaire</label>
+                    <input id="mot_de_passe" type="password" name="mot_de_passe" required
+                           autocomplete="new-password">
+                </div>
+            </div>
+
+            <p class="password-policy">
+                Au moins 12 caractères avec une minuscule, une majuscule, un chiffre
+                et un symbole. Le nouvel utilisateur devra le remplacer à sa première connexion.
+            </p>
+            <button type="submit" class="btn-success">Créer le compte</button>
+        </form>
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Comptes enregistrés</h2>
+                <p>{{ utilisateurs|length }} utilisateur(s) dans la base.</p>
+            </div>
+        </div>
+
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Identifiant</th>
+                        <th>Nom complet</th>
+                        <th>Rôle</th>
+                        <th>Statut</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for utilisateur in utilisateurs %}
+                    <tr>
+                        <td>{{ utilisateur["nom_utilisateur"] }}</td>
+                        <td>{{ utilisateur["nom_complet"] }}</td>
+                        <td>{{ utilisateur["role"] }}</td>
+                        <td>
+                            {% if utilisateur["actif"] %}
+                            <span class="status up">Actif</span>
+                            {% else %}
+                            <span class="status down">Inactif</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            <form method="POST"
+                                  action="{{ url_for('modifier_role_utilisateur', utilisateur_id=utilisateur['id']) }}"
+                                  class="user-action-form">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <select name="role" aria-label="Rôle de {{ utilisateur['nom_utilisateur'] }}">
+                                    {% for role in ['Admin', 'Technicien', 'Consultation'] %}
+                                    <option value="{{ role }}"
+                                        {% if utilisateur["role"] == role %}selected{% endif %}>
+                                        {{ role }}
+                                    </option>
+                                    {% endfor %}
+                                </select>
+                                <button class="btn-secondary" type="submit">Modifier le rôle</button>
+                            </form>
+                            {% if utilisateur["id"] != session.get("user_id") %}
+                            <form method="POST"
+                                  action="{{ url_for('modifier_statut_utilisateur', utilisateur_id=utilisateur['id']) }}"
+                                  class="user-action-form">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <input type="hidden" name="actif"
+                                       value="{{ 0 if utilisateur['actif'] else 1 }}">
+                                <button class="{% if utilisateur['actif'] %}btn-danger{% else %}btn-success{% endif %}"
+                                        type="submit">
+                                    {% if utilisateur["actif"] %}Désactiver{% else %}Activer{% endif %}
+                                </button>
+                            </form>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+</main>
+
+</body>
+</html>

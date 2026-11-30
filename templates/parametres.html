@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Paramètres de supervision | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">▤ Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+    <a class="nav-link active" href="{{ url_for('parametres_supervision') }}">⚙ Paramètres</a>
+    <a class="nav-link" href="{{ url_for('journal_activites') }}">◫ Journal</a>
+</aside>
+
+<main class="main incident-page">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+        <div class="flash-container">
+            {% for categorie, message in messages %}
+            <div class="flash-message {{ categorie }}">{{ message }}</div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    {% endwith %}
+
+    <header class="topbar topbar-compact">
+        <div>
+            <p class="eyebrow">SUPERVISION RÉSEAU</p>
+            <h1>Paramètres de supervision</h1>
+            <p class="subtitle">Contrôlez le seuil d’alerte et les comportements automatiques.</p>
+        </div>
+        <div class="topbar-actions">
+            <div class="status-pill"><span class="pulse"></span> Automation</div>
+        </div>
+    </header>
+
+    <section class="panel equipment-form-panel">
+        <form method="POST" class="user-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field-grid">
+                <div class="field">
+                    <label for="intervalle_verification">Intervalle de vérification (s)</label>
+                    <input id="intervalle_verification" type="number" min="10" name="intervalle_verification" value="{{ parametres.intervalle_verification }}">
+                </div>
+                <div class="field">
+                    <label for="seuil_indisponibilite">Seuil d’indisponibilité (minutes)</label>
+                    <input id="seuil_indisponibilite" type="number" min="1" name="seuil_indisponibilite" value="{{ parametres.seuil_indisponibilite }}">
+                </div>
+                <div class="field">
+                    <label for="retention_jours">Conservation des données (jours)</label>
+                    <input id="retention_jours" type="number" min="30" max="3650" name="retention_jours" value="{{ parametres.retention_jours }}">
+                </div>
+            </div>
+
+            <div class="field">
+                <label>
+                    <input type="checkbox" name="verification_auto" value="1" {% if parametres.verification_auto == '1' %}checked{% endif %}>
+                    Vérification automatique activée
+                </label>
+            </div>
+
+            <div class="equipment-form-actions">
+                <button class="btn-success" type="submit">Enregistrer</button>
+                <a class="btn-secondary" href="{{ url_for('accueil') }}">Retour au tableau de bord</a>
+            </div>
+        </form>
+    </section>
+
+    <section class="panel equipment-form-panel">
+        <div class="panel-heading compact-heading">
+            <div>
+                <h2>Sauvegarde de la base de données</h2>
+                <p>Créer une copie cohérente et consulter les dernières sauvegardes locales.</p>
+            </div>
+        </div>
+
+        <form method="POST" action="{{ url_for('creer_sauvegarde') }}" class="equipment-form-actions">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn-success" type="submit">Créer une sauvegarde maintenant</button>
+        </form>
+
+        {% if sauvegardes %}
+        <div class="table-wrap" style="margin-top:18px">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Fichier</th>
+                        <th>Taille</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for fichier in sauvegardes %}
+                    <tr>
+                        <td>{{ fichier.name }}</td>
+                        <td>{{ ((fichier.stat().st_size / 1024) | round(1)) }} Ko</td>
+                        <td>
+                            <a class="btn-secondary" href="{{ url_for('telecharger_sauvegarde', nom_fichier=fichier.name) }}">Télécharger</a>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty">
+            <h3>Aucune sauvegarde disponible</h3>
+            <p>Créez la première sauvegarde de la base.</p>
+        </div>
+        {% endif %}
+    </section>
+
+    <section class="panel equipment-form-panel">
+        <div class="panel-heading compact-heading">
+            <div>
+                <h2>Restaurer une sauvegarde</h2>
+                <p>Importez uniquement une sauvegarde SQLite NetWatch valide. Cette opération remplace les données actuelles.</p>
+            </div>
+        </div>
+        <form method="POST" action="{{ url_for('restaurer_sauvegarde') }}" enctype="multipart/form-data"
+              class="equipment-form-actions"
+              onsubmit="return confirm('Confirmer la restauration ? Toutes les données actuelles seront remplacées.')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="file" name="fichier_sauvegarde" accept=".db" required>
+            <button class="btn-danger" type="submit">Restaurer la sauvegarde</button>
+        </form>
+    </section>
+</main>
+</body>
+</html>

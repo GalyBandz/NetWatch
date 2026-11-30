@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Incident #{{ incident["id"] }} | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link active" href="{{ url_for('liste_interventions') }}">🔧 Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        Laboratoire réseau
+        <small>Mode démonstration</small>
+    </div>
+</aside>
+
+<main class="main incident-page">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+        <div class="flash-container">
+            {% for categorie, message in messages %}
+            <div class="flash-message {{ categorie }}">{{ message }}</div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    {% endwith %}
+
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">SUIVI TECHNIQUE</p>
+            <h1>Incident #{{ incident["id"] }}</h1>
+            <p class="subtitle">Informations et historique des interventions.</p>
+        </div>
+        {% if incident["statut"] == 'Ouvert' %}
+        <div class="mode-badge">● Incident ouvert</div>
+        {% else %}
+        <div class="mode-badge">Incident résolu</div>
+        {% endif %}
+    </header>
+
+    <div class="incident-toplinks">
+        <a href="{{ url_for('liste_interventions') }}">← Retour à la gestion des interventions</a>
+    </div>
+
+    <section class="panel intervention-detail-panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Informations de l'incident</h2>
+                <p>Créé le {{ incident["date_creation"] }}</p>
+            </div>
+        </div>
+        <dl class="incident-facts">
+            <div><dt>Équipement</dt><dd>{{ incident["equipement"] }}</dd></div>
+            <div><dt>Niveau de détection</dt><dd>{{ incident["niveau"] }}</dd></div>
+            <div><dt>Priorité de traitement</dt><dd>{{ incident["priorite"] }}</dd></div>
+            <div><dt>Statut</dt><dd>{{ incident["statut"] }}</dd></div>
+            <div><dt>Technicien assigné</dt><dd>{{ incident["technicien_assigne"] or "Non assigné" }}</dd></div>
+            <div><dt>Date de résolution</dt><dd>{{ incident["date_resolution"] or "Non résolu" }}</dd></div>
+            <div class="incident-fact-wide"><dt>Description</dt><dd>{{ incident["message"] }}</dd></div>
+        </dl>
+    </section>
+
+    {% if session.get('role') in ['Admin', 'Technicien'] %}
+    <section class="panel intervention-form-panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Affectation et priorité</h2>
+                <p>Le nom du technicien peut être effacé pour retirer l'affectation.</p>
+            </div>
+        </div>
+        <form class="intervention-form" method="POST"
+              action="{{ url_for('assigner_technicien', incident_id=incident['id']) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field">
+                <label for="technicien">Technicien assigné</label>
+                <input id="technicien" type="text" name="technicien" maxlength="100"
+                       value="{{ incident['technicien_assigne'] or '' }}"
+                       placeholder="Nom du technicien">
+            </div>
+            <div class="field">
+                <label for="priorite">Priorité</label>
+                <select id="priorite" name="priorite" required>
+                    {% for priorite in priorites %}
+                    <option value="{{ priorite }}"
+                        {% if incident["priorite"] == priorite %}selected{% endif %}>
+                        {{ priorite }}
+                    </option>
+                    {% endfor %}
+                </select>
+            </div>
+            <button class="btn-success" type="submit">Enregistrer</button>
+        </form>
+    </section>
+
+    <section class="panel intervention-form-panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Nouvelle intervention</h2>
+                <p>Enregistre une action réalisée et ses observations.</p>
+            </div>
+        </div>
+        <form class="intervention-form intervention-form-stacked" method="POST"
+              action="{{ url_for('ajouter_intervention', incident_id=incident['id']) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field">
+                <label for="intervention-technicien">Technicien</label>
+                <input id="intervention-technicien" type="text" name="technicien"
+                       maxlength="100" required
+                       value="{{ incident['technicien_assigne'] or '' }}"
+                       placeholder="Nom du technicien ayant réalisé l'action">
+            </div>
+            <div class="field">
+                <label for="action-realisee">Action technique réalisée</label>
+                <textarea id="action-realisee" name="action_realisee" maxlength="5000"
+                          rows="3" required
+                          placeholder="Décrire l'action effectuée"></textarea>
+            </div>
+            <div class="field">
+                <label for="commentaire">Commentaires et observations</label>
+                <textarea id="commentaire" name="commentaire" maxlength="5000"
+                          rows="3"
+                          placeholder="Observations complémentaires (facultatif)"></textarea>
+            </div>
+            <button class="btn-success" type="submit">Enregistrer l'intervention</button>
+        </form>
+    </section>
+    {% endif %}
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Historique des interventions</h2>
+                <p>{{ interventions|length }} intervention(s) enregistrée(s)</p>
+            </div>
+        </div>
+        {% if interventions %}
+        <div class="intervention-history">
+            {% for intervention in interventions %}
+            <article class="intervention-entry">
+                <div class="intervention-entry-header">
+                    <strong>{{ intervention["technicien"] }}</strong>
+                    <time>{{ intervention["date_intervention"] }}</time>
+                </div>
+                <h3>Action réalisée</h3>
+                <p>{{ intervention["action_realisee"] }}</p>
+                {% if intervention["commentaire"] %}
+                <h3>Commentaires</h3>
+                <p>{{ intervention["commentaire"] }}</p>
+                {% endif %}
+            </article>
+            {% endfor %}
+        </div>
+        {% else %}
+        <div class="incident-empty">
+            <p>Aucune intervention n'a encore été enregistrée.</p>
+        </div>
+        {% endif %}
+    </section>
+
+    <footer>NetWatch · Suivi des interventions techniques</footer>
+</main>
+</body>
+</html>

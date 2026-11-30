@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mot de passe | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <div class="auth-shell">
+        <main class="auth-card">
+            <div class="auth-brand">Net<span>Watch</span></div>
+            <h1>Changer le mot de passe</h1>
+            {% if changement_obligatoire %}
+            <p class="auth-subtitle">
+                Pour protéger votre compte, vous devez remplacer le mot de passe temporaire.
+            </p>
+            {% else %}
+            <p class="auth-subtitle">Choisissez un nouveau mot de passe pour votre compte.</p>
+            {% endif %}
+
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                <div class="flash-container auth-flash">
+                    {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                    {% endfor %}
+                </div>
+                {% endif %}
+            {% endwith %}
+
+            <form method="POST" class="auth-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <div class="field">
+                    <label for="mot_de_passe_actuel">Mot de passe actuel</label>
+                    <input id="mot_de_passe_actuel" type="password" name="mot_de_passe_actuel"
+                           autocomplete="current-password" required>
+                </div>
+                <div class="field">
+                    <label for="nouveau_mot_de_passe">Nouveau mot de passe</label>
+                    <input id="nouveau_mot_de_passe" type="password" name="nouveau_mot_de_passe"
+                           autocomplete="new-password" minlength="12" required>
+                </div>
+                <div class="field">
+                    <label for="confirmation">Confirmer le nouveau mot de passe</label>
+                    <input id="confirmation" type="password" name="confirmation"
+                           autocomplete="new-password" minlength="12" required>
+                </div>
+                <p class="password-policy">
+                    12 caractères minimum, avec au moins une minuscule, une majuscule,
+                    un chiffre et un symbole.
+                </p>
+                <button type="submit" class="btn-success btn-full">Enregistrer le mot de passe</button>
+            </form>
+
+            {% if not changement_obligatoire %}
+            <a class="auth-back" href="{{ url_for('accueil') }}">Retour au tableau de bord</a>
+            {% endif %}
+        </main>
+    </div>
+</body>
+</html>

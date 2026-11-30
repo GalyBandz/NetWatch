@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Rapports de supervision | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link active" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        Laboratoire réseau
+        <small>Mode démonstration</small>
+    </div>
+</aside>
+
+<main class="main incident-page">
+    <header class="topbar topbar-compact">
+        <div>
+            <p class="eyebrow">SUPERVISION RÉSEAU</p>
+            <h1>Rapports de supervision</h1>
+            <p class="subtitle">Analyse des événements et de l’état actuel du réseau.</p>
+        </div>
+        <div class="topbar-actions">
+            <div class="status-pill"><span class="pulse"></span> SLA analytics</div>
+            <div class="clock-card">
+                <span>Période</span>
+                <strong>{{ periode }}J</strong>
+            </div>
+        </div>
+    </header>
+
+    <section class="page-insights">
+        <article class="insight-item">
+            <span class="mini-label">Pannes</span>
+            <strong>{{ total_pannes }}</strong>
+            <small>événements enregistrés</small>
+        </article>
+        <article class="insight-item">
+            <span class="mini-label">Rétablissements</span>
+            <strong>{{ total_retablissements }}</strong>
+            <small>services rétablis</small>
+        </article>
+        <article class="insight-item">
+            <span class="mini-label">SLA</span>
+            <strong>{{ 100 - incidents_ouverts if incidents_ouverts < 100 else 0 }}%</strong>
+            <small>performance cible</small>
+        </article>
+    </section>
+
+    <section class="report-filters" aria-label="Période du rapport">
+        <form method="GET" action="{{ url_for('rapports') }}">
+            <label for="periode">Période :</label>
+            <select name="periode" id="periode">
+                <option value="7" {% if periode == 7 %}selected{% endif %}>
+                    7 derniers jours
+                </option>
+                <option value="30" {% if periode == 30 %}selected{% endif %}>
+                    30 derniers jours
+                </option>
+                <option value="90" {% if periode == 90 %}selected{% endif %}>
+                    90 derniers jours
+                </option>
+            </select>
+            <button class="btn-success" type="submit">Générer le rapport</button>
+        </form>
+        <div class="export-actions">
+            <a class="btn-export-pdf" href="{{ url_for('exporter_rapport_pdf', periode=periode) }}">Télécharger le rapport PDF</a>
+            <a class="btn-secondary" href="{{ url_for('exporter_rapport_csv', periode=periode) }}">Exporter CSV</a>
+        </div>
+        <p class="report-period">
+            Période analysée : du {{ date_debut }} au {{ date_fin }}
+        </p>
+        <p class="report-notice">
+            Les statistiques proviennent des événements enregistrés dans SQLite.
+            Les données du mode démonstration ne prouvent pas une connectivité réelle.
+        </p>
+    </section>
+
+    <section class="report-grid" aria-label="Statistiques du rapport">
+        <article class="report-card">
+            <span>Total des pannes sur la période</span>
+            <h2 class="red">{{ total_pannes }}</h2>
+        </article>
+        <article class="report-card">
+            <span>Rétablissements sur la période</span>
+            <h2 class="green">{{ total_retablissements }}</h2>
+        </article>
+        <article class="report-card">
+            <span>Incidents actuellement ouverts</span>
+            <h2 class="orange">{{ incidents_ouverts }}</h2>
+        </article>
+        <article class="report-card">
+            <span>Équipements enregistrés</span>
+            <h2>{{ total_equipements }}</h2>
+        </article>
+    </section>
+
+    <section class="panel report-section">
+        <div class="panel-heading">
+            <div>
+                <h2>Événements de la période</h2>
+                <p>{{ evenements|length }} événement(s) enregistré(s)</p>
+            </div>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Équipement</th>
+                        <th>Événement</th>
+                        <th>Description</th>
+                        <th>Date</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for evenement in evenements %}
+                    <tr>
+                        <td>{{ evenement["equipement_nom"] }}</td>
+                        <td>{{ evenement["type_evenement"] }}</td>
+                        <td>{{ evenement["description"] }}</td>
+                        <td>{{ evenement["date_evenement"] }}</td>
+                    </tr>
+                    {% else %}
+                    <tr>
+                        <td colspan="4" class="report-empty">
+                            Aucun événement pour cette période.
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <footer>NetWatch · Rapport généré à partir des données SQLite</footer>
+</main>
+
+</body>
+</html>

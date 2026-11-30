@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NetWatch | Équipements</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link active" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">▤ Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        Laboratoire réseau
+        <small>Mode démonstration</small>
+    </div>
+</aside>
+
+<main class="main incident-page">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <div class="flash-container">
+                {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    {% endwith %}
+
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">CENTRE DE SUPERVISION</p>
+            <h1>Équipements</h1>
+            <p class="subtitle">Inventaire, état et accès aux fiches détaillées.</p>
+        </div>
+        <div class="mode-badge">● MODE DÉMO</div>
+    </header>
+
+    <div class="incident-toplinks">
+        <a href="{{ url_for('accueil') }}">← Retour au tableau de bord</a>
+        {% if session.get('role') == 'Admin' %}
+        <a class="btn-secondary" href="{{ url_for('ajouter_equipement') }}">
+            + Ajouter un équipement
+        </a>
+        {% endif %}
+    </div>
+
+    <section class="stats incident-cards">
+        <article class="stat-card">
+            <p>Équipements enregistrés</p>
+            <h2>{{ total }}</h2>
+        </article>
+        <article class="stat-card">
+            <p>Disponibles</p>
+            <h2 class="green">{{ disponibles }}</h2>
+        </article>
+        <article class="stat-card">
+            <p>En panne</p>
+            <h2 class="red">{{ en_panne }}</h2>
+        </article>
+        <article class="stat-card">
+            <p>Résultats affichés</p>
+            <h2>{{ equipements|length }}</h2>
+        </article>
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Inventaire réseau</h2>
+                <p>Recherche par nom, adresse IP, type ou VLAN</p>
+            </div>
+        </div>
+
+        <form method="GET" action="{{ url_for('gestion_equipements') }}"
+              class="incident-filters">
+            <label class="sr-only" for="equipment-search">
+                Rechercher par nom, adresse IP, type ou VLAN
+            </label>
+            <input id="equipment-search" type="search" name="recherche"
+                   value="{{ recherche }}"
+                   placeholder="Nom, adresse IP, type ou VLAN">
+
+            <label class="sr-only" for="equipment-status">Filtrer par état</label>
+            <select id="equipment-status" name="statut">
+                <option value="">Tous les états</option>
+                <option value="Disponible" {% if statut_filtre == 'Disponible' %}selected{% endif %}>Disponibles</option>
+                <option value="En panne" {% if statut_filtre == 'En panne' %}selected{% endif %}>En panne</option>
+            </select>
+
+            <label class="sr-only" for="equipment-type">Filtrer par type</label>
+            <select id="equipment-type" name="type">
+                <option value="">Tous les types</option>
+                {% for type_equipement in types_equipements %}
+                <option value="{{ type_equipement }}" {% if type_filtre == type_equipement %}selected{% endif %}>
+                    {{ type_equipement }}
+                </option>
+                {% endfor %}
+            </select>
+
+            <button class="btn-success" type="submit">Filtrer</button>
+            <a class="btn-secondary" href="{{ url_for('gestion_equipements') }}">Réinitialiser</a>
+        </form>
+
+        {% if equipements %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Équipement</th>
+                        <th>Adresse IP</th>
+                        <th>Type</th>
+                        <th>Zone / VLAN</th>
+                        <th>État</th>
+                        <th>Mode</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for eq in equipements %}
+                    <tr>
+                        <td>
+                            <a class="equipment-link"
+                               href="{{ url_for('detail_equipement', equipement_id=eq.id) }}">
+                                <strong>{{ eq.nom }}</strong>
+                            </a>
+                        </td>
+                        <td class="ip">{{ eq.ip }}</td>
+                        <td>{{ eq.type }}</td>
+                        <td>{{ eq.vlan }}</td>
+                        <td>
+                            {% if eq.statut == 'Disponible' %}
+                                <span class="status up">● Disponible</span>
+                            {% else %}
+                                <span class="status down">● En panne</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ eq.mode }}</td>
+                        <td>
+                            <div class="equipment-actions">
+                                {% if session.get('role') in ['Admin', 'Technicien'] %}
+                                {% if eq.statut == 'Disponible' %}
+                                <form method="POST" action="{{ url_for('simuler_panne', identifiant=eq.id) }}">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                    <button class="btn-danger" type="submit">Simuler panne</button>
+                                </form>
+                                {% else %}
+                                <form method="POST" action="{{ url_for('retablir_equipement', identifiant=eq.id) }}">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                    <button class="btn-success" type="submit">Rétablir</button>
+                                </form>
+                                {% endif %}
+                                {% endif %}
+                                {% if session.get('role') == 'Admin' %}
+                                <a class="btn-secondary equipment-action-link"
+                                   href="{{ url_for('modifier_equipement', equipement_id=eq.id) }}">
+                                    Modifier
+                                </a>
+                                <form method="POST"
+                                      action="{{ url_for('supprimer_equipement', equipement_id=eq.id) }}"
+                                      onsubmit="return confirm('Confirmer la suppression de cet équipement ?');">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                    <button class="btn-danger" type="submit">Supprimer</button>
+                                </form>
+                                {% endif %}
+                            </div>
+                        </td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty">
+            <h3>Aucun équipement trouvé</h3>
+            <p>Modifie les filtres ou réinitialise la recherche.</p>
+        </div>
+        {% endif %}
+    </section>
+
+    <footer>NetWatch · Inventaire réseau · Prototype pédagogique</footer>
+</main>
+</body>
+</html>

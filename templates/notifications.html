@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Notifications | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">▤ Interventions</a>
+    <a class="nav-link active" href="{{ url_for('notifications') }}">♢ Notifications</a>
+
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        Laboratoire réseau
+        <small>Mode démonstration</small>
+    </div>
+</aside>
+
+<main class="main incident-page">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+    <div class="flash-container">
+        {% for categorie, message in messages %}
+        <div class="flash-message {{ categorie }}">{{ message }}</div>
+        {% endfor %}
+    </div>
+    {% endif %}
+    {% endwith %}
+
+    <header class="topbar topbar-compact">
+        <div>
+            <p class="eyebrow">SUPERVISION RÉSEAU</p>
+            <h1>Centre de notifications</h1>
+            <p class="subtitle">Alertes internes enregistrées par NetWatch.</p>
+        </div>
+        <div class="topbar-actions">
+            <div class="status-pill"><span class="pulse"></span> Alerting live</div>
+            <div class="clock-card">
+                <span>Non lues</span>
+                <strong>{{ non_lues }}</strong>
+            </div>
+        </div>
+    </header>
+
+    <section class="page-filters" aria-label="Filtres des notifications">
+        <div class="incident-filters">
+            <form method="GET" action="{{ url_for('notifications') }}" class="inline-filter-form">
+                <input type="search" name="recherche" placeholder="Recherche par équipement ou texte" value="{{ recherche }}">
+                <select name="niveau">
+                    <option value="">Tous les niveaux</option>
+                    <option value="Critique" {% if niveau_filtre == 'Critique' %}selected{% endif %}>Critique</option>
+                    <option value="Information" {% if niveau_filtre == 'Information' %}selected{% endif %}>Information</option>
+                    <option value="Avertissement" {% if niveau_filtre == 'Avertissement' %}selected{% endif %}>Avertissement</option>
+                </select>
+                <select name="lu">
+                    <option value="">Tous</option>
+                    <option value="0" {% if etat_filtre == '0' %}selected{% endif %}>Non lues</option>
+                    <option value="1" {% if etat_filtre == '1' %}selected{% endif %}>Lues</option>
+                </select>
+                <button class="btn-success" type="submit">Filtrer</button>
+                <a class="btn-secondary" href="{{ url_for('notifications') }}">Réinitialiser</a>
+            </form>
+            <form method="POST" action="{{ url_for('marquer_toutes_notifications_lues') }}" class="inline-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button class="btn-secondary" type="submit">Tout marquer comme lu</button>
+            </form>
+        </div>
+    </section>
+
+    <section class="page-insights">
+        <article class="insight-item">
+            <span class="mini-label">Alertes actives</span>
+            <strong>{{ non_lues }}</strong>
+            <small>notifications non lues</small>
+        </article>
+        <article class="insight-item">
+            <span class="mini-label">Niveau critique</span>
+            <strong>{{ notifications | selectattr('niveau', 'equalto', 'Critique') | list | length }}</strong>
+            <small>alertes prioritaires</small>
+        </article>
+        <article class="insight-item">
+            <span class="mini-label">État de traitement</span>
+            <strong>{{ (notifications | length) - (notifications | selectattr('lu','equalto',1) | list | length) }}</strong>
+            <small>encours de validation</small>
+        </article>
+    </section>
+
+    {% if notifications %}
+        {% for notification in notifications %}
+        <section class="panel">
+            <div class="panel-heading">
+                <div>
+                    <h2>{{ notification["titre"] }}</h2>
+                    <p>{{ notification["message"] }}</p>
+                </div>
+                {% if notification["niveau"] == "Critique" %}
+                <span class="status down">{{ notification["niveau"] }}</span>
+                {% else %}
+                <span class="status up">{{ notification["niveau"] }}</span>
+                {% endif %}
+            </div>
+            <div class="panel-heading">
+                <div>
+                    <strong>{{ notification["equipement_nom"] }}</strong>
+                    <p>{{ notification["date_creation"] }}</p>
+                </div>
+                {% if notification["lu"] == 0 and session.get('role') in ['Admin', 'Technicien'] %}
+                <form method="POST"
+                      action="{{ url_for('lire_notification', notification_id=notification['id']) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button class="btn-success" type="submit">Marquer comme lue</button>
+                </form>
+                {% elif notification["lu"] != 0 %}
+                <span class="status up">Notification déjà lue</span>
+                {% else %}
+                <span class="status up">Lecture seule</span>
+                {% endif %}
+            </div>
+        </section>
+        {% endfor %}
+    {% else %}
+    <section class="panel">
+        <div class="empty-state">
+            <h3>Aucune notification disponible</h3>
+            <p>Les alertes de panne et de rétablissement apparaîtront ici.</p>
+        </div>
+    </section>
+    {% endif %}
+
+    <footer>NetWatch · Notifications internes · Prototype pédagogique</footer>
+</main>
+</body>
+</html>

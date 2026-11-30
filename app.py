@@ -1,0 +1,2850 @@
+
+from flask import Flask, render_template, redirect, url_for, flash, request, session
+from flask import send_file, jsonify
+import csv
+import io
+from contextlib import closing
+from io import BytesIO
+import ipaddress
+import sqlite3
+import subprocess
+import platform
+from pathlib import Path
+from datetime import datetime, timedelta
+from xml.sax.saxutils import escape
+import secrets
+import hmac
+import re
+
+import os
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import (
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
+
+app = Flask(__name__)
+
+app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("FLASK_COOKIE_SECURE") == "1"
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "supervision.db"
+STATUT_RESOLU = "Résolu"
+STATUT_EN_PANNE = "En panne"
+SQL_WHERE = " WHERE "
+SQL_AND = " AND "
+SQL_STATUT = "statut = ?"
+MESSAGE_EQUIPEMENT_ABSENT = "Équipement introuvable."
+PRIORITES_INCIDENT = ("Critique", "Élevée", "Moyenne", "Faible")
+TYPES_EQUIPEMENTS = ("Routeur", "Switch", "PC", "Serveur")
+VLANS_AUTORISES = (
+    "Réseau",
+    "VLAN 10",
+    "VLAN 20",
+    "VLAN 30",
+    "VLAN 40",
+    "VLAN 50",
+)
+
+EQUIPEMENTS_INITIAUX = [
+    ("R1", "Routeur", "192.168.10.1", "Réseau"),
+    ("Switch0", "Switch", "192.168.10.2", "Réseau"),
+    ("PC 1 - Direction", "PC", "192.168.10.10", "VLAN 10"),
+    ("PC 2 - Direction", "PC", "192.168.10.2", "VLAN 10"),
+    ("PC 3 - Direction", "PC", "192.168.10.3", "VLAN 10"),
+    ("PC 4 - Direction", "PC", "192.168.10.13", "VLAN 10"),
+    ("PC 1 - RH", "PC", "192.168.30.5", "VLAN 30"),
+    ("PC 2 - RH", "PC", "192.168.30.6", "VLAN 30"),
+    ("PC 3 - RH", "PC", "192.168.30.7", "VLAN 30"),
+    ("PC 4 - RH", "PC", "192.168.30.8", "VLAN 30"),
+    ("PC 1 - Informatique", "PC", "192.168.40.10", "VLAN 40"),
+    ("PC 2 - Informatique", "PC", "192.168.40.11", "VLAN 40"),
+    ("PC 3 - Informatique", "PC", "192.168.40.12", "VLAN 40"),
+    ("PC 1 - Comptabilité", "PC", "192.168.20.10", "VLAN 20"),
+    ("PC 2 - Comptabilité", "PC", "192.168.20.11", "VLAN 20"),
+    ("PC 3 - Comptabilité", "PC", "192.168.20.12", "VLAN 20"),
+    ("PC 4 - Comptabilité", "PC", "192.168.20.13", "VLAN 20"),
+    ("PC 5 - Comptabilité", "PC", "192.168.20.14", "VLAN 20"),
+    ("PC 6 - Comptabilité", "PC", "192.168.20.15", "VLAN 20"),
+    ("PC 7 - Comptabilité", "PC", "192.168.20.16", "VLAN 20"),
+    ("PC 8 - Comptabilité", "PC", "192.168.20.17", "VLAN 20"),
+    ("Serveur 0", "Serveur", "192.168.50.10", "VLAN 50"),
+    ("Serveur 1", "Serveur", "192.168.50.11", "VLAN 50"),
+]
+
+
+INITIALISATION_DB_EN_COURS = False
+
+
+def _schema_db_est_initialise():
+    try:
+        with sqlite3.connect(DB_PATH) as probe:
+            resultat = probe.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'equipements'"
+            ).fetchone()
+            return resultat is not None
+    except sqlite3.DatabaseError:
+        return False
+
+
+def connecter_db():
+    global INITIALISATION_DB_EN_COURS
+
+    if not DB_PATH.exists():
+        DB_PATH.touch()
+
+    if not INITIALISATION_DB_EN_COURS and not _schema_db_est_initialise():
+        INITIALISATION_DB_EN_COURS = True
+        try:
+            initialiser_db()
+        finally:
+            INITIALISATION_DB_EN_COURS = False
+
+    connexion = sqlite3.connect(DB_PATH)
+    connexion.row_factory = sqlite3.Row
+    connexion.execute("PRAGMA foreign_keys = ON")
+    return connexion
+
+
+def generer_csrf_token():
+    token = session.get("csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+    return token
+
+
+def mot_de_passe_valide(mot_de_passe):
+    return (
+        len(mot_de_passe) >= 12
+        and any(caractere.islower() for caractere in mot_de_passe)
+        and any(caractere.isupper() for caractere in mot_de_passe)
+        and any(caractere.isdigit() for caractere in mot_de_passe)
+        and any(not caractere.isalnum() for caractere in mot_de_passe)
+    )
+
+
+def generer_mot_de_passe_initial():
+    groupes = (
+        "abcdefghijklmnopqrstuvwxyz",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "0123456789",
+        "!@#$%^&*()-_=+",
+    )
+    mot_de_passe = [secrets.choice(groupe) for groupe in groupes]
+    caracteres = "".join(groupes)
+    mot_de_passe.extend(secrets.choice(caracteres) for _ in range(20))
+    secrets.SystemRandom().shuffle(mot_de_passe)
+    return "".join(mot_de_passe)
+
+
+@app.context_processor
+def inject_csrf_token():
+    return {"csrf_token": generer_csrf_token}
+
+
+def utilisateur_connecte():
+    user_id = session.get("user_id")
+    if not user_id:
+        return None
+
+    with closing(connecter_db()) as db:
+        return db.execute(
+            "SELECT * FROM utilisateurs WHERE id = ? AND actif = 1",
+            (user_id,),
+        ).fetchone()
+
+
+def autorise_roles(*roles):
+    utilisateur = utilisateur_connecte()
+    if utilisateur is None:
+        return False
+    return utilisateur["role"] in roles
+
+
+@app.before_request
+def proteger_formulaires():
+    if (
+        request.endpoint == "static"
+        or request.endpoint == "api_sante"
+        or request.path.startswith("/static")
+    ):
+        return None
+
+    if request.endpoint == "login":
+        if request.method == "POST":
+            return verifier_csrf()
+        return None
+
+    if request.endpoint == "logout" and request.method == "GET":
+        return redirect(url_for("accueil"))
+
+    utilisateur = utilisateur_connecte()
+    if utilisateur is None:
+        flash("Veuillez vous connecter pour accéder à NetWatch.", "warning")
+        return redirect(url_for("login"))
+
+    if (
+        utilisateur["must_change_password"]
+        and request.endpoint not in {"changer_mot_de_passe", "logout"}
+    ):
+        flash("Vous devez remplacer votre mot de passe avant de continuer.", "warning")
+        return redirect(url_for("changer_mot_de_passe"))
+
+    roles_admin = {
+        "gestion_utilisateurs",
+        "modifier_role_utilisateur",
+        "modifier_statut_utilisateur",
+        "journal_activites",
+        "parametres_supervision",
+        "creer_sauvegarde",
+        "telecharger_sauvegarde",
+        "restaurer_sauvegarde",
+        "ajouter_equipement",
+        "modifier_equipement",
+        "supprimer_equipement",
+    }
+    roles_technicien = {
+        "simuler_panne",
+        "retablir_equipement",
+        "test_detection",
+        "test_retablissement",
+        "verifier_reseau",
+        "resoudre_incident",
+        "assigner_technicien",
+        "ajouter_intervention",
+        "lire_notification",
+    }
+    if request.endpoint in roles_admin and utilisateur["role"] != "Admin":
+        flash("Accès réservé au rôle Administrateur.", "warning")
+        return redirect(url_for("accueil"))
+
+    if request.endpoint in roles_technicien and utilisateur["role"] not in {"Admin", "Technicien"}:
+        flash("Votre rôle ne permet pas cette opération.", "warning")
+        return redirect(url_for("accueil"))
+
+    if request.method == "POST":
+        endpoints_post_autorises = roles_admin | roles_technicien | {
+            "changer_mot_de_passe",
+            "logout",
+        }
+        if request.endpoint not in endpoints_post_autorises:
+            flash("Cette opération n'est pas autorisée.", "warning")
+            return redirect(url_for("accueil"))
+        return verifier_csrf()
+
+    return None
+
+
+def verifier_csrf():
+    token_session = session.get("csrf_token")
+    token_form = request.form.get("csrf_token", "")
+    if not token_session or not token_form or not hmac.compare_digest(token_session, token_form):
+        flash("Jeton CSRF invalide ou manquant. La requête a été refusée.", "warning")
+        return redirect(request.referrer or url_for("accueil"))
+    return None
+
+
+def enregistrer_activite(type_evenement, message, details="", source="systeme"):
+    with closing(connecter_db()) as db:
+        with db:
+            db.execute("""
+                INSERT INTO journal_activites (
+                    type_evenement,
+                    message,
+                    details,
+                    source,
+                    date_evenement
+                )
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                type_evenement,
+                message,
+                details,
+                source,
+                datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+            ))
+
+
+def get_parametre(cle, defaut=""):
+    with connecter_db() as db:
+        valeur = db.execute(
+            "SELECT valeur FROM parametres_supervision WHERE cle = ?",
+            (cle,),
+        ).fetchone()
+    return (valeur["valeur"] if valeur is not None else defaut)
+
+
+def set_parametre(cle, valeur):
+    with connecter_db() as db:
+        db.execute(
+            """
+            INSERT INTO parametres_supervision (cle, valeur)
+            VALUES (?, ?)
+            ON CONFLICT(cle)
+            DO UPDATE SET valeur = excluded.valeur
+            """,
+            (cle, str(valeur)),
+        )
+
+
+def initialiser_db():
+    with connecter_db() as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS equipements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nom TEXT UNIQUE NOT NULL,
+                type TEXT NOT NULL,
+                ip TEXT NOT NULL,
+                vlan TEXT NOT NULL,
+                statut TEXT NOT NULL DEFAULT 'Disponible',
+                mode TEXT NOT NULL DEFAULT 'DEMO',
+                derniere_verification TEXT
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS incidents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                equipement TEXT NOT NULL,
+                message TEXT NOT NULL,
+                niveau TEXT NOT NULL,
+                date_creation TEXT NOT NULL,
+                statut TEXT NOT NULL DEFAULT 'Ouvert'
+            )
+        """)
+
+        colonnes_incidents = {
+            colonne["name"]
+            for colonne in db.execute(
+                "PRAGMA table_info(incidents)"
+            ).fetchall()
+        }
+        if "technicien_assigne" not in colonnes_incidents:
+            db.execute(
+                "ALTER TABLE incidents ADD COLUMN technicien_assigne TEXT"
+            )
+        if "date_resolution" not in colonnes_incidents:
+            db.execute(
+                "ALTER TABLE incidents ADD COLUMN date_resolution TEXT"
+            )
+        priorite_ajoutee = "priorite" not in colonnes_incidents
+        if priorite_ajoutee:
+            db.execute(
+                "ALTER TABLE incidents ADD COLUMN priorite TEXT NOT NULL "
+                "DEFAULT 'Moyenne'"
+            )
+
+        if priorite_ajoutee:
+            db.execute("""
+                UPDATE incidents
+                SET priorite = CASE niveau
+                    WHEN 'Critique' THEN 'Critique'
+                    WHEN 'Avertissement' THEN 'Moyenne'
+                    WHEN 'Information' THEN 'Faible'
+                    ELSE 'Moyenne'
+                END
+            """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS interventions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                incident_id INTEGER NOT NULL,
+                technicien TEXT NOT NULL,
+                commentaire TEXT NOT NULL,
+                action_realisee TEXT NOT NULL,
+                date_intervention TEXT NOT NULL,
+                FOREIGN KEY (incident_id)
+                    REFERENCES incidents(id)
+                    ON DELETE CASCADE
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_interventions_incident_date
+            ON interventions (incident_id, id DESC)
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS historique_supervision (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                equipement_id INTEGER,
+                equipement_nom TEXT NOT NULL,
+                adresse_ip TEXT NOT NULL,
+                resultat TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                detail TEXT,
+                date_verification TEXT NOT NULL,
+                FOREIGN KEY (equipement_id)
+                    REFERENCES equipements(id)
+                    ON DELETE SET NULL
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS evenements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                equipement_id INTEGER,
+                equipement_nom TEXT NOT NULL,
+                type_evenement TEXT NOT NULL,
+                description TEXT NOT NULL,
+                date_evenement TEXT NOT NULL,
+                FOREIGN KEY (equipement_id)
+                    REFERENCES equipements(id)
+                    ON DELETE SET NULL
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                equipement_id INTEGER,
+                equipement_nom TEXT NOT NULL,
+                titre TEXT NOT NULL,
+                message TEXT NOT NULL,
+                niveau TEXT NOT NULL,
+                date_creation TEXT NOT NULL,
+                lu INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (equipement_id)
+                    REFERENCES equipements(id)
+                    ON DELETE SET NULL
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS parametres_supervision (
+                cle TEXT PRIMARY KEY,
+                valeur TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS journal_activites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type_evenement TEXT NOT NULL,
+                message TEXT NOT NULL,
+                details TEXT,
+                source TEXT NOT NULL DEFAULT 'systeme',
+                date_evenement TEXT NOT NULL
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS utilisateurs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nom_utilisateur TEXT NOT NULL UNIQUE,
+                nom_complet TEXT NOT NULL,
+                mot_de_passe_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'Consultation',
+                actif INTEGER NOT NULL DEFAULT 1,
+                derniere_connexion TEXT,
+                must_change_password INTEGER NOT NULL DEFAULT 1
+            )
+        """)
+
+        colonnes_utilisateurs = {
+            colonne["name"]
+            for colonne in db.execute("PRAGMA table_info(utilisateurs)").fetchall()
+        }
+        if "must_change_password" not in colonnes_utilisateurs:
+            db.execute(
+                "ALTER TABLE utilisateurs ADD COLUMN must_change_password "
+                "INTEGER NOT NULL DEFAULT 1"
+            )
+
+        nombre_utilisateurs = db.execute(
+            "SELECT COUNT(*) FROM utilisateurs"
+        ).fetchone()[0]
+        if nombre_utilisateurs == 0:
+            nom_admin = os.environ.get("NETWATCH_ADMIN_USERNAME", "admin").strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]{3,50}", nom_admin):
+                raise ValueError(
+                    "NETWATCH_ADMIN_USERNAME doit contenir de 3 à 50 caractères "
+                    "alphanumériques, point, tiret ou souligné."
+                )
+            mot_de_passe_admin = os.environ.get("NETWATCH_ADMIN_PASSWORD")
+            if mot_de_passe_admin and not mot_de_passe_valide(mot_de_passe_admin):
+                raise ValueError(
+                    "NETWATCH_ADMIN_PASSWORD doit contenir au moins 12 caractères, "
+                    "une minuscule, une majuscule, un chiffre et un symbole."
+                )
+            if not mot_de_passe_admin:
+                mot_de_passe_admin = generer_mot_de_passe_initial()
+                print(
+                    "Compte administrateur NetWatch initialisé. "
+                    f"Identifiant : {nom_admin} | Mot de passe temporaire : "
+                    f"{mot_de_passe_admin}"
+                )
+            db.execute(
+                """
+                INSERT INTO utilisateurs (
+                    nom_utilisateur,
+                    nom_complet,
+                    mot_de_passe_hash,
+                    role,
+                    actif,
+                    must_change_password
+                ) VALUES (?, ?, ?, 'Admin', 1, 1)
+                """,
+                (
+                    nom_admin,
+                    "Administrateur",
+                    generate_password_hash(mot_de_passe_admin),
+                ),
+            )
+
+        parametres_par_defaut = {
+            "intervalle_verification": "60",
+            "verification_auto": "1",
+            "seuil_indisponibilite": "1",
+        }
+        for cle, valeur in parametres_par_defaut.items():
+            db.execute(
+                """
+                INSERT OR IGNORE INTO parametres_supervision (cle, valeur)
+                VALUES (?, ?)
+                """,
+                (cle, valeur),
+            )
+
+        db.execute(
+            """
+            DELETE FROM equipements
+            WHERE nom IN (
+                'PC-Direction',
+                'PC-Comptabilite',
+                'PC-RH',
+                'PC-Informatique',
+                'Serveur-Web',
+                'Serveur-DNS'
+            )
+            """
+        )
+
+        for nom, type_eq, ip, vlan in EQUIPEMENTS_INITIAUX:
+            mode = "DEMO" if ip == "192.168.10.1" or type_eq == "Switch" else "REAL"
+            db.execute("""
+                INSERT INTO equipements
+                (nom, type, ip, vlan, statut, mode)
+                VALUES (?, ?, ?, ?, 'Disponible', ?)
+                ON CONFLICT(nom) DO UPDATE SET
+                    type = excluded.type,
+                    ip = excluded.ip,
+                    vlan = excluded.vlan,
+                    mode = excluded.mode
+            """, (nom, type_eq, ip, vlan, mode))
+
+
+def enregistrer_verification(equipement, resultat, mode, detail=""):
+    date_verification = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with connecter_db() as db:
+        db.execute("""
+            INSERT INTO historique_supervision (
+                equipement_id,
+                equipement_nom,
+                adresse_ip,
+                resultat,
+                mode,
+                detail,
+                date_verification
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            equipement["id"],
+            equipement["nom"],
+            equipement["ip"],
+            resultat,
+            mode,
+            detail,
+            date_verification
+        ))
+        db.execute("""
+            UPDATE equipements
+            SET derniere_verification = ?
+            WHERE id = ?
+        """, (date_verification, equipement["id"]))
+
+
+def enregistrer_evenement(
+    equipement_id,
+    equipement_nom,
+    type_evenement,
+    description,
+    db=None
+):
+    maintenant = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    requete = """
+        INSERT INTO evenements (
+            equipement_id,
+            equipement_nom,
+            type_evenement,
+            description,
+            date_evenement
+        )
+        VALUES (?, ?, ?, ?, ?)
+    """
+    valeurs = (
+        equipement_id,
+        equipement_nom,
+        type_evenement,
+        description,
+        maintenant
+    )
+
+    if db is None:
+        with connecter_db() as connexion:
+            connexion.execute(requete, valeurs)
+    else:
+        db.execute(requete, valeurs)
+
+
+def creer_notification(
+    equipement_id,
+    equipement_nom,
+    titre,
+    message,
+    niveau,
+    db=None
+):
+    maintenant = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    requete = """
+        INSERT INTO notifications (
+            equipement_id,
+            equipement_nom,
+            titre,
+            message,
+            niveau,
+            date_creation
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+    """
+    valeurs = (
+        equipement_id,
+        equipement_nom,
+        titre,
+        message,
+        niveau,
+        maintenant
+    )
+
+    if db is None:
+        with connecter_db() as connexion:
+            connexion.execute(requete, valeurs)
+    else:
+        db.execute(requete, valeurs)
+
+
+def traiter_changement_etat(equipement_id, nouvel_etat, detail):
+    if nouvel_etat not in ("Disponible", STATUT_EN_PANNE):
+        raise ValueError("Le nouvel état de l'équipement n'est pas valide.")
+
+    maintenant = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    message_panne = "Panne détectée automatiquement"
+
+    with closing(connecter_db()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        equipement = db.execute("""
+            SELECT id, nom, statut
+            FROM equipements
+            WHERE id = ?
+        """, (equipement_id,)).fetchone()
+
+        if equipement is None or equipement["statut"] == nouvel_etat:
+            return
+
+        db.execute("""
+            UPDATE equipements
+            SET statut = ?, derniere_verification = ?
+            WHERE id = ?
+        """, (nouvel_etat, maintenant, equipement_id))
+
+        type_evenement = "Panne" if nouvel_etat == STATUT_EN_PANNE else "Rétablissement"
+        description = detail or (
+            "Panne détectée automatiquement" if nouvel_etat == STATUT_EN_PANNE
+            else "Équipement rétabli automatiquement"
+        )
+        enregistrer_activite(
+            "supervision",
+            f"État mis à jour : {equipement['nom']} -> {nouvel_etat}",
+            f"{type_evenement} · {description}",
+            source="moteur",
+        )
+
+        if nouvel_etat == STATUT_EN_PANNE:
+            incident_existant = db.execute("""
+                SELECT id FROM incidents
+                WHERE equipement = ?
+                  AND statut = 'Ouvert'
+                  AND message LIKE ?
+            """, (equipement["nom"], f"{message_panne}%")).fetchone()
+
+            if incident_existant is None:
+                message = (
+                    f"{message_panne} : {detail}"
+                    if detail
+                    else message_panne
+                )
+                db.execute("""
+                    INSERT INTO incidents
+                    (equipement, message, niveau, date_creation, statut, priorite)
+                    VALUES (?, ?, 'Critique', ?, 'Ouvert', 'Critique')
+                """, (equipement["nom"], message, maintenant))
+                enregistrer_evenement(
+                    equipement["id"],
+                    equipement["nom"],
+                    "Panne",
+                    "Panne détectée automatiquement",
+                    db=db
+                )
+                creer_notification(
+                    equipement["id"],
+                    equipement["nom"],
+                    "Panne détectée",
+                    "Une panne a été détectée sur cet équipement.",
+                    "Critique",
+                    db=db
+                )
+        else:
+            incident_automatique_ouvert = db.execute("""
+                SELECT id FROM incidents
+                WHERE equipement = ?
+                  AND statut = 'Ouvert'
+                  AND message LIKE ?
+            """, (equipement["nom"], f"{message_panne}%")).fetchone()
+
+            if incident_automatique_ouvert is not None:
+                db.execute("""
+                    UPDATE incidents
+                    SET statut = ?, date_resolution = ?
+                    WHERE equipement = ?
+                      AND statut = 'Ouvert'
+                      AND message LIKE ?
+                """, (
+                    STATUT_RESOLU,
+                    maintenant,
+                    equipement["nom"],
+                    f"{message_panne}%"
+                ))
+                enregistrer_evenement(
+                    equipement["id"],
+                    equipement["nom"],
+                    "Rétablissement",
+                    "Équipement rétabli automatiquement",
+                    db=db
+                )
+                creer_notification(
+                    equipement["id"],
+                    equipement["nom"],
+                    "Équipement rétabli",
+                    "L'équipement est de nouveau disponible.",
+                    "Information",
+                    db=db
+                )
+
+
+@app.route("/demo/test-detection/<int:equipement_id>", methods=["POST"])
+def test_detection(equipement_id):
+    traiter_changement_etat(
+        equipement_id,
+        STATUT_EN_PANNE,
+        "Panne de test en mode démonstration"
+    )
+    flash("Test de détection exécuté.", "info")
+    return redirect(url_for("accueil"))
+
+
+@app.route("/demo/test-retablissement/<int:equipement_id>", methods=["POST"])
+def test_retablissement(equipement_id):
+    traiter_changement_etat(
+        equipement_id,
+        "Disponible",
+        "Équipement rétabli en mode démonstration"
+    )
+    flash("Test de rétablissement exécuté.", "success")
+    return redirect(url_for("accueil"))
+
+
+@app.route("/notifications")
+def notifications():
+    niveau_filtre = request.args.get("niveau", "").strip()
+    etat_filtre = request.args.get("lu", "").strip()
+    recherche = request.args.get("recherche", "").strip()
+
+    conditions = []
+    parametres = []
+    if niveau_filtre:
+        conditions.append("niveau = ?")
+        parametres.append(niveau_filtre)
+    if etat_filtre in ("0", "1"):
+        conditions.append("lu = ?")
+        parametres.append(int(etat_filtre))
+    if recherche:
+        conditions.append("(titre LIKE ? OR message LIKE ? OR equipement_nom LIKE ?)")
+        terme = f"%{recherche}%"
+        parametres.extend([terme, terme, terme])
+
+    sql = "SELECT * FROM notifications"
+    if conditions:
+        sql += " WHERE " + " AND ".join(conditions)
+    sql += " ORDER BY id DESC LIMIT 200"
+
+    with connecter_db() as db:
+        liste_notifications = db.execute(sql, parametres).fetchall()
+        non_lues = db.execute("""
+            SELECT COUNT(*)
+            FROM notifications
+            WHERE lu = 0
+        """).fetchone()[0]
+
+    return render_template(
+        "notifications.html",
+        notifications=liste_notifications,
+        non_lues=non_lues,
+        niveau_filtre=niveau_filtre,
+        etat_filtre=etat_filtre,
+        recherche=recherche,
+    )
+
+
+@app.route("/notifications/lire-tout", methods=["POST"])
+def marquer_toutes_notifications_lues():
+    with closing(connecter_db()) as db:
+        with db:
+            db.execute("UPDATE notifications SET lu = 1 WHERE lu = 0")
+    flash("Toutes les notifications ont été marquées comme lues.", "success")
+    return redirect(url_for("notifications"))
+
+
+@app.route(
+    "/notifications/lire/<int:notification_id>",
+    methods=["POST"]
+)
+def lire_notification(notification_id):
+    with connecter_db() as db:
+        resultat = db.execute("""
+            UPDATE notifications
+            SET lu = 1
+            WHERE id = ?
+        """, (notification_id,))
+
+    if resultat.rowcount:
+        flash("Notification marquée comme lue.", "success")
+    else:
+        flash("Notification introuvable.", "warning")
+    return redirect(url_for("notifications"))
+
+
+@app.route("/historique")
+def historique():
+    with connecter_db() as db:
+        verifications = db.execute("""
+            SELECT
+                equipement_nom,
+                adresse_ip,
+                resultat,
+                mode,
+                detail,
+                date_verification
+            FROM historique_supervision
+            ORDER BY id DESC
+            LIMIT 200
+        """).fetchall()
+
+        disponibilite_historique = db.execute("""
+            SELECT
+                substr(date_verification, 1, 10) AS jour,
+                ROUND(
+                    100.0 * SUM(CASE WHEN resultat = 'Disponible' THEN 1 ELSE 0 END) / COUNT(*),
+                    1
+                ) AS pourcentage
+            FROM historique_supervision
+            WHERE date_verification >= datetime('now', '-7 days')
+            GROUP BY substr(date_verification, 1, 10)
+            ORDER BY jour ASC
+        """).fetchall()
+
+    return render_template(
+        "historique.html",
+        verifications=verifications,
+        disponibilite_historique=disponibilite_historique,
+    )
+
+
+@app.route("/rapports")
+def rapports():
+    periode = request.args.get("periode", default=7, type=int)
+    if periode not in (7, 30, 90):
+        periode = 7
+
+    maintenant = datetime.now()
+    date_debut = maintenant - timedelta(days=periode)
+    donnees = charger_donnees_rapport(periode, maintenant)
+
+    return render_template(
+        "rapports.html",
+        periode=periode,
+        date_debut=date_debut.strftime("%d/%m/%Y %H:%M"),
+        date_fin=maintenant.strftime("%d/%m/%Y %H:%M"),
+        **donnees
+    )
+
+
+def charger_donnees_rapport(periode, maintenant):
+    date_debut = maintenant - timedelta(days=periode)
+    date_iso_sql = (
+        "substr(date_evenement, 7, 4) || '-' "
+        "|| substr(date_evenement, 4, 2) || '-' "
+        "|| substr(date_evenement, 1, 2) "
+        "|| substr(date_evenement, 11)"
+    )
+
+    with closing(connecter_db()) as db:
+        evenements = db.execute(f"""
+            SELECT equipement_nom, type_evenement, description, date_evenement
+            FROM evenements
+            WHERE datetime({date_iso_sql}) >= datetime(?)
+              AND datetime({date_iso_sql}) <= datetime(?)
+            ORDER BY datetime({date_iso_sql}) DESC, id DESC
+        """, (
+            date_debut.strftime("%Y-%m-%d %H:%M:%S"),
+            maintenant.strftime("%Y-%m-%d %H:%M:%S")
+        )).fetchall()
+
+        statistiques = db.execute(f"""
+            SELECT
+                SUM(CASE WHEN type_evenement = 'Panne' THEN 1 ELSE 0 END)
+                    AS total_pannes,
+                SUM(CASE
+                    WHEN type_evenement = 'Rétablissement' THEN 1
+                    ELSE 0
+                END) AS total_retablissements
+            FROM evenements
+            WHERE datetime({date_iso_sql}) >= datetime(?)
+              AND datetime({date_iso_sql}) <= datetime(?)
+        """, (
+            date_debut.strftime("%Y-%m-%d %H:%M:%S"),
+            maintenant.strftime("%Y-%m-%d %H:%M:%S")
+        )).fetchone()
+
+        incidents_ouverts = db.execute("""
+            SELECT COUNT(*) FROM incidents
+            WHERE statut = 'Ouvert'
+        """).fetchone()[0]
+
+        total_equipements = db.execute(
+            "SELECT COUNT(*) FROM equipements"
+        ).fetchone()[0]
+
+    return {
+        "total_pannes": statistiques["total_pannes"] or 0,
+        "total_retablissements": statistiques["total_retablissements"] or 0,
+        "incidents_ouverts": incidents_ouverts,
+        "total_equipements": total_equipements,
+        "evenements": evenements,
+    }
+
+
+@app.route("/rapports/csv")
+def exporter_rapport_csv():
+    periode = request.args.get("periode", default=7, type=int)
+    if periode not in (7, 30, 90):
+        periode = 7
+
+    maintenant = datetime.now()
+    donnees = charger_donnees_rapport(periode, maintenant)
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["equipement_nom", "type_evenement", "description", "date_evenement"])
+    for evenement in donnees["evenements"]:
+        writer.writerow([
+            evenement.get("equipement_nom", ""),
+            evenement.get("type_evenement", ""),
+            evenement.get("description", ""),
+            evenement.get("date_evenement", ""),
+        ])
+
+    export = output.getvalue().encode("utf-8")
+    return send_file(
+        io.BytesIO(export),
+        mimetype="text/csv",
+        as_attachment=True,
+        download_name=f"netwatch_rapport_{periode}_jours.csv",
+    )
+
+
+@app.route("/rapports/pdf")
+def exporter_rapport_pdf():
+    periode = request.args.get("periode", default=7, type=int)
+    if periode not in (7, 30, 90):
+        periode = 7
+
+    maintenant = datetime.now()
+    date_debut = maintenant - timedelta(days=periode)
+    donnees = charger_donnees_rapport(periode, maintenant)
+
+    buffer = BytesIO()
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(
+        name="ReportTitle",
+        parent=styles["Title"],
+        fontName="Helvetica-Bold",
+        fontSize=24,
+        leading=29,
+        textColor=colors.HexColor("#173b70"),
+        alignment=TA_CENTER,
+        spaceAfter=6 * mm,
+    ))
+    styles.add(ParagraphStyle(
+        name="ReportSubtitle",
+        parent=styles["Normal"],
+        fontSize=11,
+        leading=16,
+        textColor=colors.HexColor("#52647a"),
+        alignment=TA_CENTER,
+        spaceAfter=3 * mm,
+    ))
+    styles.add(ParagraphStyle(
+        name="ReportSection",
+        parent=styles["Heading2"],
+        fontSize=14,
+        leading=18,
+        textColor=colors.HexColor("#173b70"),
+        spaceBefore=5 * mm,
+        spaceAfter=3 * mm,
+    ))
+    styles.add(ParagraphStyle(
+        name="ReportCell",
+        parent=styles["BodyText"],
+        fontSize=8,
+        leading=10,
+        spaceAfter=0,
+    ))
+    styles.add(ParagraphStyle(
+        name="ReportNotice",
+        parent=styles["Normal"],
+        fontSize=8,
+        leading=11,
+        textColor=colors.HexColor("#718096"),
+        alignment=TA_CENTER,
+    ))
+
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        rightMargin=16 * mm,
+        leftMargin=16 * mm,
+        topMargin=18 * mm,
+        bottomMargin=18 * mm,
+        title=f"NetWatch - Rapport de supervision ({periode} jours)",
+        author="NetWatch",
+    )
+    story = [
+        Paragraph("NETWATCH", styles["ReportTitle"]),
+        Paragraph("Rapport de supervision réseau", styles["ReportSubtitle"]),
+        Paragraph(
+            f"Période analysée : du {date_debut.strftime('%d/%m/%Y %H:%M')} "
+            f"au {maintenant.strftime('%d/%m/%Y %H:%M')}",
+            styles["ReportSubtitle"],
+        ),
+        Paragraph(
+            f"Généré le {maintenant.strftime('%d/%m/%Y à %H:%M')}",
+            styles["ReportSubtitle"],
+        ),
+        Paragraph(
+            "Source : événements enregistrés dans SQLite. "
+            "Les données du mode démonstration ne prouvent pas une "
+            "connectivité réelle.",
+            styles["ReportNotice"],
+        ),
+        Spacer(1, 7 * mm),
+        Paragraph("Statistiques générales", styles["ReportSection"]),
+    ]
+
+    resume = [
+        ["Indicateur", "Résultat"],
+        ["Pannes sur la période", str(donnees["total_pannes"])],
+        ["Rétablissements sur la période", str(donnees["total_retablissements"])],
+        ["Incidents actuellement ouverts", str(donnees["incidents_ouverts"])],
+        ["Équipements enregistrés", str(donnees["total_equipements"])],
+    ]
+    resume_table = Table(resume, colWidths=[120 * mm, 55 * mm], repeatRows=1)
+    resume_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#173b70")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("BACKGROUND", (0, 1), (-1, -1), colors.HexColor("#f4f7fb")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [
+            colors.white,
+            colors.HexColor("#f4f7fb"),
+        ]),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#d8e0ea")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+    ]))
+    story.extend([
+        resume_table,
+        Paragraph("Historique des événements", styles["ReportSection"]),
+    ])
+
+    evenements = [[
+        Paragraph("<b>Équipement</b>", styles["ReportCell"]),
+        Paragraph("<b>Événement</b>", styles["ReportCell"]),
+        Paragraph("<b>Description</b>", styles["ReportCell"]),
+        Paragraph("<b>Date</b>", styles["ReportCell"]),
+    ]]
+    for evenement in donnees["evenements"]:
+        evenements.append([
+            Paragraph(
+                escape(str(evenement["equipement_nom"] or "—")),
+                styles["ReportCell"],
+            ),
+            Paragraph(
+                escape(str(evenement["type_evenement"] or "—")),
+                styles["ReportCell"],
+            ),
+            Paragraph(
+                escape(str(evenement["description"] or "—")),
+                styles["ReportCell"],
+            ),
+            Paragraph(
+                escape(str(evenement["date_evenement"] or "—")),
+                styles["ReportCell"],
+            ),
+        ])
+    if not donnees["evenements"]:
+        evenements.append([
+            Paragraph("Aucun événement pour cette période.", styles["ReportCell"]),
+            "",
+            "",
+            "",
+        ])
+
+    events_table = Table(
+        evenements,
+        colWidths=[35 * mm, 32 * mm, 75 * mm, 33 * mm],
+        repeatRows=1,
+        hAlign="LEFT",
+    )
+    events_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#173b70")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("BACKGROUND", (0, 1), (-1, -1), colors.white),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [
+            colors.white,
+            colors.HexColor("#f4f7fb"),
+        ]),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#d8e0ea")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(events_table)
+
+    def ajouter_pied_de_page(canvas, doc):
+        canvas.saveState()
+        canvas.setStrokeColor(colors.HexColor("#d8e0ea"))
+        canvas.line(16 * mm, 13 * mm, A4[0] - 16 * mm, 13 * mm)
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.HexColor("#718096"))
+        canvas.drawString(16 * mm, 8 * mm, "NetWatch - Rapport de supervision")
+        canvas.drawRightString(
+            A4[0] - 16 * mm,
+            8 * mm,
+            f"Page {doc.page}",
+        )
+        canvas.restoreState()
+
+    document.build(
+        story,
+        onFirstPage=ajouter_pied_de_page,
+        onLaterPages=ajouter_pied_de_page,
+    )
+    buffer.seek(0)
+    return send_file(
+        buffer,
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=(
+            f"netwatch_rapport_{periode}_jours_"
+            f"{maintenant.strftime('%Y%m%d_%H%M')}.pdf"
+        ),
+    )
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if utilisateur_connecte() is not None:
+        return redirect(url_for("accueil"))
+
+    if request.method == "POST":
+        nom_utilisateur = request.form.get("nom_utilisateur", "").strip()
+        mot_de_passe = request.form.get("mot_de_passe", "")
+
+        with closing(connecter_db()) as db:
+            utilisateur = db.execute(
+                "SELECT * FROM utilisateurs WHERE nom_utilisateur = ? AND actif = 1",
+                (nom_utilisateur,),
+            ).fetchone()
+
+        if utilisateur and check_password_hash(utilisateur["mot_de_passe_hash"], mot_de_passe):
+            session.clear()
+            session["user_id"] = utilisateur["id"]
+            session["role"] = utilisateur["role"]
+            session["nom_utilisateur"] = utilisateur["nom_utilisateur"]
+            session["nom_complet"] = utilisateur["nom_complet"]
+            with closing(connecter_db()) as db:
+                with db:
+                    db.execute(
+                        "UPDATE utilisateurs SET derniere_connexion = ? WHERE id = ?",
+                        (
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            utilisateur["id"],
+                        ),
+                    )
+            enregistrer_activite(
+                "authentification",
+                "Connexion réussie",
+                f"{utilisateur['nom_utilisateur']} ({utilisateur['role']})",
+                source="interface",
+            )
+            if utilisateur["must_change_password"]:
+                flash("Choisissez un nouveau mot de passe pour terminer la connexion.", "warning")
+                return redirect(url_for("changer_mot_de_passe"))
+            flash("Connexion réussie. Bienvenue dans NetWatch.", "success")
+            return redirect(url_for("accueil"))
+
+        flash("Identifiant ou mot de passe incorrect.", "danger")
+
+    return render_template("login.html")
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    flash("Vous avez été déconnecté.", "info")
+    return redirect(url_for("login"))
+
+
+@app.route("/compte/mot-de-passe", methods=["GET", "POST"])
+def changer_mot_de_passe():
+    utilisateur = utilisateur_connecte()
+    if utilisateur is None:
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        mot_de_passe_actuel = request.form.get("mot_de_passe_actuel", "")
+        nouveau_mot_de_passe = request.form.get("nouveau_mot_de_passe", "")
+        confirmation = request.form.get("confirmation", "")
+
+        if not check_password_hash(
+            utilisateur["mot_de_passe_hash"],
+            mot_de_passe_actuel,
+        ):
+            flash("Le mot de passe actuel est incorrect.", "danger")
+        elif nouveau_mot_de_passe != confirmation:
+            flash("La confirmation ne correspond pas au nouveau mot de passe.", "warning")
+        elif not mot_de_passe_valide(nouveau_mot_de_passe):
+            flash(
+                "Le nouveau mot de passe doit contenir au moins 12 caractères, "
+                "une minuscule, une majuscule, un chiffre et un symbole.",
+                "warning",
+            )
+        elif check_password_hash(
+            utilisateur["mot_de_passe_hash"],
+            nouveau_mot_de_passe,
+        ):
+            flash("Choisissez un mot de passe différent de l'ancien.", "warning")
+        else:
+            with closing(connecter_db()) as db:
+                with db:
+                    db.execute(
+                        """
+                        UPDATE utilisateurs
+                        SET mot_de_passe_hash = ?, must_change_password = 0
+                        WHERE id = ?
+                        """,
+                        (generate_password_hash(nouveau_mot_de_passe), utilisateur["id"]),
+                    )
+            session["csrf_token"] = secrets.token_urlsafe(32)
+            enregistrer_activite(
+                "sécurité",
+                "Mot de passe modifié",
+                utilisateur["nom_utilisateur"],
+                source="interface",
+            )
+            flash("Mot de passe modifié avec succès.", "success")
+            return redirect(url_for("accueil"))
+
+    return render_template(
+        "changer_mot_de_passe.html",
+        changement_obligatoire=bool(utilisateur["must_change_password"]),
+    )
+
+
+@app.route("/utilisateurs", methods=["GET", "POST"])
+def gestion_utilisateurs():
+    if request.method == "POST":
+        nom_utilisateur = request.form.get("nom_utilisateur", "").strip()
+        nom_complet = request.form.get("nom_complet", "").strip()
+        mot_de_passe = request.form.get("mot_de_passe", "")
+        role = request.form.get("role", "Consultation").strip()
+
+        if not re.fullmatch(r"[A-Za-z0-9._-]{3,50}", nom_utilisateur):
+            flash(
+                "L'identifiant doit contenir de 3 à 50 caractères : lettres, "
+                "chiffres, point, tiret ou souligné.",
+                "warning",
+            )
+        elif not nom_complet or len(nom_complet) > 100:
+            flash("Le nom complet est obligatoire et limité à 100 caractères.", "warning")
+        elif not mot_de_passe_valide(mot_de_passe):
+            flash(
+                "Le mot de passe doit contenir au moins 12 caractères, "
+                "une minuscule, une majuscule, un chiffre et un symbole.",
+                "warning",
+            )
+        elif role not in {"Admin", "Technicien", "Consultation"}:
+            flash("Rôle invalide.", "warning")
+        else:
+            with closing(connecter_db()) as db:
+                with db:
+                    existant = db.execute(
+                        "SELECT 1 FROM utilisateurs WHERE nom_utilisateur = ?",
+                        (nom_utilisateur,),
+                    ).fetchone()
+                    if existant is None:
+                        db.execute(
+                            """
+                            INSERT INTO utilisateurs (
+                                nom_utilisateur,
+                                nom_complet,
+                                mot_de_passe_hash,
+                                role,
+                                actif,
+                                must_change_password
+                            ) VALUES (?, ?, ?, ?, 1, 1)
+                            """,
+                            (
+                                nom_utilisateur,
+                                nom_complet,
+                                generate_password_hash(mot_de_passe),
+                                role,
+                            ),
+                        )
+            if existant is not None:
+                flash("Ce nom d'utilisateur existe déjà.", "warning")
+            else:
+                flash("Compte utilisateur créé avec succès.", "success")
+                enregistrer_activite(
+                    "utilisateur",
+                    "Création d'un compte utilisateur",
+                    f"{nom_utilisateur} ({role})",
+                    source="interface",
+                )
+                return redirect(url_for("gestion_utilisateurs"))
+
+    with closing(connecter_db()) as db:
+        utilisateurs = db.execute(
+            "SELECT * FROM utilisateurs ORDER BY id"
+        ).fetchall()
+
+    return render_template("utilisateurs.html", utilisateurs=utilisateurs)
+
+
+@app.route("/utilisateurs/<int:utilisateur_id>/role", methods=["POST"])
+def modifier_role_utilisateur(utilisateur_id):
+    role = request.form.get("role", "").strip()
+    if role not in {"Admin", "Technicien", "Consultation"}:
+        flash("Rôle invalide.", "warning")
+        return redirect(url_for("gestion_utilisateurs"))
+
+    if utilisateur_id == session.get("user_id") and role != "Admin":
+        flash("Vous ne pouvez pas retirer votre propre rôle Administrateur.", "warning")
+        return redirect(url_for("gestion_utilisateurs"))
+
+    with closing(connecter_db()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        cible = db.execute(
+            "SELECT id, nom_utilisateur, role, actif FROM utilisateurs WHERE id = ?",
+            (utilisateur_id,),
+        ).fetchone()
+        if cible is None:
+            flash("Utilisateur introuvable.", "warning")
+            return redirect(url_for("gestion_utilisateurs"))
+
+        if cible["role"] == "Admin" and cible["actif"] and role != "Admin":
+            autres_admins = db.execute(
+                """
+                SELECT COUNT(*) FROM utilisateurs
+                WHERE role = 'Admin' AND actif = 1 AND id != ?
+                """,
+                (utilisateur_id,),
+            ).fetchone()[0]
+            if not autres_admins:
+                flash("Impossible de retirer le dernier administrateur actif.", "warning")
+                return redirect(url_for("gestion_utilisateurs"))
+
+        db.execute(
+            "UPDATE utilisateurs SET role = ? WHERE id = ?",
+            (role, utilisateur_id),
+        )
+        db.commit()
+
+    enregistrer_activite(
+        "utilisateur",
+        "Rôle utilisateur modifié",
+        f"{cible['nom_utilisateur']} -> {role}",
+        source="interface",
+    )
+    flash("Rôle utilisateur mis à jour.", "success")
+    return redirect(url_for("gestion_utilisateurs"))
+
+
+@app.route("/utilisateurs/<int:utilisateur_id>/statut", methods=["POST"])
+def modifier_statut_utilisateur(utilisateur_id):
+    cible_id = session.get("user_id")
+    try:
+        actif = int(request.form.get("actif", ""))
+    except ValueError:
+        actif = -1
+
+    if actif not in (0, 1):
+        flash("Statut de compte invalide.", "warning")
+        return redirect(url_for("gestion_utilisateurs"))
+    if utilisateur_id == cible_id and actif == 0:
+        flash("Vous ne pouvez pas désactiver votre propre compte.", "warning")
+        return redirect(url_for("gestion_utilisateurs"))
+
+    with closing(connecter_db()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        cible = db.execute(
+            "SELECT id, nom_utilisateur, role, actif FROM utilisateurs WHERE id = ?",
+            (utilisateur_id,),
+        ).fetchone()
+        if cible is None:
+            flash("Utilisateur introuvable.", "warning")
+            return redirect(url_for("gestion_utilisateurs"))
+
+        if cible["role"] == "Admin" and cible["actif"] and not actif:
+            autres_admins = db.execute(
+                """
+                SELECT COUNT(*) FROM utilisateurs
+                WHERE role = 'Admin' AND actif = 1 AND id != ?
+                """,
+                (utilisateur_id,),
+            ).fetchone()[0]
+            if not autres_admins:
+                flash("Impossible de désactiver le dernier administrateur actif.", "warning")
+                return redirect(url_for("gestion_utilisateurs"))
+
+        db.execute(
+            "UPDATE utilisateurs SET actif = ? WHERE id = ?",
+            (actif, utilisateur_id),
+        )
+        db.commit()
+
+    enregistrer_activite(
+        "utilisateur",
+        "Compte utilisateur activé" if actif else "Compte utilisateur désactivé",
+        cible["nom_utilisateur"],
+        source="interface",
+    )
+    flash("Statut du compte mis à jour.", "success")
+    return redirect(url_for("gestion_utilisateurs"))
+
+
+@app.route("/interventions")
+def liste_interventions():
+    recherche = request.args.get("recherche", "").strip()
+    statut = request.args.get("statut", "").strip()
+    priorite = request.args.get("priorite", "").strip()
+
+    conditions = []
+    parametres = []
+    if recherche:
+        terme = f"%{recherche}%"
+        conditions.append("(equipement LIKE ? OR message LIKE ?)")
+        parametres.extend((terme, terme))
+    if statut in ("Ouvert", STATUT_RESOLU):
+        conditions.append("statut = ?")
+        parametres.append(statut)
+    if priorite in PRIORITES_INCIDENT:
+        conditions.append("priorite = ?")
+        parametres.append(priorite)
+    else:
+        priorite = ""
+
+    sql = "SELECT * FROM incidents"
+    if conditions:
+        sql += SQL_WHERE + SQL_AND.join(conditions)
+    sql += """
+        ORDER BY CASE statut WHEN 'Ouvert' THEN 0 ELSE 1 END,
+                 date_creation DESC, id DESC
+    """
+    with closing(connecter_db()) as db:
+        incidents = db.execute(sql, parametres).fetchall()
+
+    return render_template(
+        "interventions.html",
+        incidents=incidents,
+        recherche=recherche,
+        statut_filtre=statut,
+        priorite_filtre=priorite,
+        priorites=PRIORITES_INCIDENT,
+    )
+
+
+@app.route("/interventions/<int:incident_id>")
+def detail_intervention(incident_id):
+    with closing(connecter_db()) as db:
+        incident = db.execute(
+            "SELECT * FROM incidents WHERE id = ?",
+            (incident_id,)
+        ).fetchone()
+        if incident is None:
+            interventions = []
+        else:
+            interventions = db.execute("""
+                SELECT *
+                FROM interventions
+                WHERE incident_id = ?
+                ORDER BY id DESC
+            """, (incident_id,)).fetchall()
+
+    if incident is None:
+        flash("Incident introuvable.", "warning")
+        return redirect(url_for("liste_interventions"))
+
+    return render_template(
+        "detail_intervention.html",
+        incident=incident,
+        interventions=interventions,
+        priorites=PRIORITES_INCIDENT,
+    )
+
+
+@app.route(
+    "/interventions/<int:incident_id>/assigner",
+    methods=["POST"]
+)
+def assigner_technicien(incident_id):
+    technicien = request.form.get("technicien", "").strip()
+    priorite = request.form.get("priorite", "").strip()
+    if len(technicien) > 100:
+        flash("Le nom du technicien ne doit pas dépasser 100 caractères.", "warning")
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+    if priorite not in PRIORITES_INCIDENT:
+        flash("La priorité sélectionnée n'est pas valide.", "warning")
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+    with closing(connecter_db()) as db:
+        with db:
+            resultat = db.execute("""
+                UPDATE incidents
+                SET technicien_assigne = ?, priorite = ?
+                WHERE id = ?
+            """, (technicien or None, priorite, incident_id))
+
+    if resultat.rowcount:
+        flash("Affectation et priorité enregistrées.", "success")
+    else:
+        flash("Incident introuvable.", "warning")
+        return redirect(url_for("liste_interventions"))
+    return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+
+@app.route(
+    "/interventions/<int:incident_id>/ajouter",
+    methods=["POST"]
+)
+def ajouter_intervention(incident_id):
+    technicien = request.form.get("technicien", "").strip()
+    action_realisee = request.form.get("action_realisee", "").strip()
+    commentaire = request.form.get("commentaire", "").strip()
+
+    if not technicien or not action_realisee:
+        flash("Le technicien et l'action réalisée sont obligatoires.", "warning")
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+    if len(technicien) > 100:
+        flash("Le nom du technicien ne doit pas dépasser 100 caractères.", "warning")
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+    if len(action_realisee) > 5000 or len(commentaire) > 5000:
+        flash("L'action et le commentaire sont limités à 5 000 caractères.", "warning")
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+    maintenant = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    with closing(connecter_db()) as db:
+        with db:
+            incident = db.execute(
+                "SELECT id, statut FROM incidents WHERE id = ?",
+                (incident_id,)
+            ).fetchone()
+            if incident is not None:
+                db.execute("""
+                    INSERT INTO interventions (
+                        incident_id,
+                        technicien,
+                        commentaire,
+                        action_realisee,
+                        date_intervention
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                """, (
+                    incident_id,
+                    technicien,
+                    commentaire or "Aucun commentaire.",
+                    action_realisee,
+                    maintenant,
+                ))
+
+    if incident is None:
+        flash("Incident introuvable.", "warning")
+        return redirect(url_for("liste_interventions"))
+    flash("Intervention enregistrée.", "success")
+    return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+
+@app.route("/journal")
+def journal_activites():
+    type_filtre = request.args.get("type", "").strip()
+    recherche = request.args.get("recherche", "").strip()
+
+    conditions = []
+    parametres = []
+    if type_filtre:
+        conditions.append("type_evenement = ?")
+        parametres.append(type_filtre)
+    if recherche:
+        conditions.append("(message LIKE ? OR details LIKE ? OR source LIKE ?)")
+        terme = f"%{recherche}%"
+        parametres.extend((terme, terme, terme))
+
+    sql = "SELECT * FROM journal_activites"
+    if conditions:
+        sql += " WHERE " + " AND ".join(conditions)
+    sql += " ORDER BY id DESC LIMIT 500"
+
+    with connecter_db() as db:
+        activites = db.execute(sql, parametres).fetchall()
+        types = db.execute(
+            "SELECT DISTINCT type_evenement FROM journal_activites ORDER BY type_evenement"
+        ).fetchall()
+    return render_template(
+        "journal.html",
+        activites=activites,
+        types=types,
+        type_filtre=type_filtre,
+        recherche=recherche,
+    )
+
+
+@app.route("/journal/csv")
+def exporter_journal_csv():
+    type_filtre = request.args.get("type", "").strip()
+    recherche = request.args.get("recherche", "").strip()
+    conditions = []
+    parametres = []
+    if type_filtre:
+        conditions.append("type_evenement = ?")
+        parametres.append(type_filtre)
+    if recherche:
+        conditions.append("(message LIKE ? OR details LIKE ? OR source LIKE ?)")
+        terme = f"%{recherche}%"
+        parametres.extend((terme, terme, terme))
+
+    sql = "SELECT date_evenement, type_evenement, message, details, source FROM journal_activites"
+    if conditions:
+        sql += " WHERE " + " AND ".join(conditions)
+    sql += " ORDER BY id DESC"
+
+    output = io.StringIO()
+    output.write("\ufeff")
+    writer = csv.writer(output)
+    writer.writerow(("Date", "Type", "Message", "Détails", "Source"))
+    with closing(connecter_db()) as db:
+        for ligne in db.execute(sql, parametres).fetchall():
+            writer.writerow((
+                ligne["date_evenement"],
+                ligne["type_evenement"],
+                ligne["message"],
+                ligne["details"] or "",
+                ligne["source"],
+            ))
+
+    export = output.getvalue().encode("utf-8")
+    return send_file(
+        io.BytesIO(export),
+        mimetype="text/csv",
+        as_attachment=True,
+        download_name=f"journal_netwatch_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+    )
+
+
+@app.route("/api/health")
+def api_sante():
+    try:
+        with closing(connecter_db()) as db:
+            db.execute("SELECT 1").fetchone()
+            equipements = db.execute("SELECT COUNT(*) FROM equipements").fetchone()[0]
+            incidents = db.execute(
+                "SELECT COUNT(*) FROM incidents WHERE statut = 'Ouvert'"
+            ).fetchone()[0]
+        return jsonify({
+            "statut": "ok",
+            "base": "accessible",
+            "equipements": equipements,
+            "incidents_ouverts": incidents,
+            "horodatage": datetime.now().isoformat(timespec="seconds"),
+        })
+    except sqlite3.Error:
+        return jsonify({
+            "statut": "degrade",
+            "base": "inaccessible",
+        }), 503
+
+
+@app.route("/parametres", methods=["GET", "POST"])
+def parametres_supervision():
+    if request.method == "POST":
+        intervalle = request.form.get("intervalle_verification", "60").strip()
+        auto = request.form.get("verification_auto", "1").strip()
+        seuil = request.form.get("seuil_indisponibilite", "1").strip()
+        retention = request.form.get("retention_jours", "365").strip()
+
+        try:
+            intervalle_int = int(intervalle)
+            if intervalle_int < 10:
+                raise ValueError
+        except ValueError:
+            flash("L’intervalle doit être un nombre entier supérieur ou égal à 10 secondes.", "warning")
+            return redirect(url_for("parametres_supervision"))
+        try:
+            retention_int = int(retention)
+            if retention_int < 30 or retention_int > 3650:
+                raise ValueError
+        except ValueError:
+            flash("La conservation doit être comprise entre 30 et 3 650 jours.", "warning")
+            return redirect(url_for("parametres_supervision"))
+
+        auto_valeur = "1" if auto in ("1", "true", "True", "on") else "0"
+        seuil_int = int(seuil) if seuil else 1
+        set_parametre("intervalle_verification", intervalle_int)
+        set_parametre("verification_auto", auto_valeur)
+        set_parametre("seuil_indisponibilite", max(1, seuil_int))
+        set_parametre("retention_jours", retention_int)
+        enregistrer_activite(
+            "configuration",
+            "Paramètres de supervision mis à jour",
+            f"Intervalle: {intervalle_int}s | Vérification auto: {auto_valeur} | "
+            f"Seuil indisponibilité: {max(1, seuil_int)} | Rétention: {retention_int} jours",
+            source="interface",
+        )
+        flash("Paramètres de supervision enregistrés.", "success")
+        return redirect(url_for("parametres_supervision"))
+
+    parametres = {
+        "intervalle_verification": get_parametre("intervalle_verification", "60"),
+        "verification_auto": get_parametre("verification_auto", "1"),
+        "seuil_indisponibilite": get_parametre("seuil_indisponibilite", "1"),
+        "retention_jours": get_parametre("retention_jours", "365"),
+    }
+    dossiers_sauvegardes = BASE_DIR / "sauvegardes"
+    sauvegardes = []
+    if dossiers_sauvegardes.exists():
+        sauvegardes = sorted(
+            (
+                fichier for fichier in dossiers_sauvegardes.glob("supervision_*.db")
+                if fichier.is_file()
+            ),
+            key=lambda fichier: fichier.stat().st_mtime,
+            reverse=True,
+        )[:10]
+    return render_template(
+        "parametres.html",
+        parametres=parametres,
+        sauvegardes=sauvegardes,
+    )
+
+
+@app.route("/parametres/sauvegarder", methods=["POST"])
+def creer_sauvegarde():
+    dossiers_sauvegardes = BASE_DIR / "sauvegardes"
+    dossiers_sauvegardes.mkdir(exist_ok=True)
+    nom_fichier = (
+        f"supervision_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.db"
+    )
+    destination = dossiers_sauvegardes / nom_fichier
+
+    try:
+        with sqlite3.connect(DB_PATH) as source:
+            with sqlite3.connect(destination) as copie:
+                source.backup(copie)
+    except sqlite3.Error as erreur:
+        if destination.exists():
+            destination.unlink()
+        flash("La sauvegarde a échoué.", "danger")
+        enregistrer_activite(
+            "sauvegarde",
+            "Échec de la sauvegarde de la base",
+            str(erreur),
+            source="interface",
+        )
+        return redirect(url_for("parametres_supervision"))
+
+    enregistrer_activite(
+        "sauvegarde",
+        "Sauvegarde de la base créée",
+        str(destination),
+        source="interface",
+    )
+    flash(f"Sauvegarde créée : {nom_fichier}", "success")
+    return redirect(url_for("parametres_supervision"))
+
+
+@app.route("/parametres/sauvegardes/<path:nom_fichier>/telecharger")
+def telecharger_sauvegarde(nom_fichier):
+    dossier = (BASE_DIR / "sauvegardes").resolve()
+    fichier = (dossier / nom_fichier).resolve()
+    if not fichier.is_relative_to(dossier) or not fichier.is_file():
+        flash("Sauvegarde introuvable.", "warning")
+        return redirect(url_for("parametres_supervision"))
+    return send_file(
+        fichier,
+        mimetype="application/octet-stream",
+        as_attachment=True,
+        download_name=fichier.name,
+    )
+
+
+@app.route("/parametres/restaurer", methods=["POST"])
+def restaurer_sauvegarde():
+    fichier = request.files.get("fichier_sauvegarde")
+    if fichier is None or not fichier.filename.lower().endswith(".db"):
+        flash("Sélectionnez un fichier de sauvegarde SQLite .db.", "warning")
+        return redirect(url_for("parametres_supervision"))
+
+    temporaire = BASE_DIR / f"restauration_{secrets.token_hex(8)}.db"
+    try:
+        fichier.save(temporaire)
+        with sqlite3.connect(temporaire) as verification:
+            integrity = verification.execute("PRAGMA integrity_check").fetchone()
+            if not integrity or integrity[0] != "ok":
+                raise sqlite3.DatabaseError("integrité SQLite invalide")
+            tables = {
+                ligne[0]
+                for ligne in verification.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if not {"equipements", "incidents", "utilisateurs"} <= tables:
+                raise sqlite3.DatabaseError("structure NetWatch invalide")
+        os.replace(temporaire, DB_PATH)
+    except (sqlite3.DatabaseError, OSError):
+        if temporaire.exists():
+            temporaire.unlink()
+        flash("Restauration refusée : sauvegarde SQLite NetWatch invalide.", "danger")
+        enregistrer_activite(
+            "restauration",
+            "Échec de restauration",
+            "Le fichier transmis n’est pas une sauvegarde NetWatch valide.",
+            source="interface",
+        )
+        return redirect(url_for("parametres_supervision"))
+
+    initialiser_db()
+    enregistrer_activite(
+        "restauration",
+        "Sauvegarde restaurée",
+        "La base NetWatch a été remplacée par la sauvegarde importée.",
+        source="interface",
+    )
+    flash("Sauvegarde restaurée avec succès.", "success")
+    return redirect(url_for("parametres_supervision"))
+
+
+def donnees_tableau_de_bord(db):
+    equipements = [
+        dict(ligne) for ligne in db.execute(
+            "SELECT * FROM equipements ORDER BY id"
+        ).fetchall()
+    ]
+
+    total = db.execute("SELECT COUNT(*) FROM equipements").fetchone()[0]
+    disponibles = db.execute(
+        "SELECT COUNT(*) FROM equipements WHERE statut = 'Disponible'"
+    ).fetchone()[0]
+    en_panne = db.execute(
+        "SELECT COUNT(*) FROM equipements WHERE statut = ?",
+        (STATUT_EN_PANNE,),
+    ).fetchone()[0]
+
+    incidents_ouverts = db.execute(
+        "SELECT COUNT(*) FROM incidents WHERE statut = 'Ouvert'"
+    ).fetchone()[0]
+    incidents_critiques_ouverts = db.execute(
+        "SELECT COUNT(*) FROM incidents WHERE statut = 'Ouvert' AND niveau = 'Critique'"
+    ).fetchone()[0]
+    total_pannes = db.execute(
+        "SELECT COUNT(*) FROM evenements WHERE type_evenement = 'Panne'"
+    ).fetchone()[0]
+    total_retablissements = db.execute(
+        "SELECT COUNT(*) FROM evenements WHERE type_evenement = 'Rétablissement'"
+    ).fetchone()[0]
+
+    repartition_statuts = [
+        dict(ligne) for ligne in db.execute("""
+            SELECT statut, COUNT(*) AS total
+            FROM equipements
+            GROUP BY statut
+        """).fetchall()
+    ]
+
+    repartition_incidents = [
+        dict(ligne) for ligne in db.execute("""
+            SELECT niveau, COUNT(*) AS total
+            FROM incidents
+            GROUP BY niveau
+        """).fetchall()
+    ]
+
+    notifications_non_lues = db.execute(
+        "SELECT COUNT(*) FROM notifications WHERE lu = 0"
+    ).fetchone()[0]
+
+    notifications_recentes = [
+        dict(ligne) for ligne in db.execute("""
+            SELECT *
+            FROM notifications
+            ORDER BY id DESC
+            LIMIT 5
+        """).fetchall()
+    ]
+
+    evolution_evenements = [
+        dict(ligne) for ligne in db.execute("""
+            SELECT
+                substr(date_evenement, 1, 10) AS jour,
+                SUM(CASE WHEN type_evenement = 'Panne' THEN 1 ELSE 0 END) AS pannes,
+                SUM(CASE WHEN type_evenement = 'Rétablissement' THEN 1 ELSE 0 END) AS retablissements
+            FROM evenements
+            WHERE type_evenement IN ('Panne', 'Rétablissement')
+            GROUP BY substr(date_evenement, 1, 10)
+            ORDER BY substr(date_evenement, 7, 4) || substr(date_evenement, 4, 2) || substr(date_evenement, 1, 2) DESC
+            LIMIT 7
+        """).fetchall()
+    ][::-1]
+
+    evenements_recents = [
+        dict(ligne) for ligne in db.execute("""
+            SELECT * FROM evenements
+            ORDER BY id DESC
+            LIMIT 10
+        """).fetchall()
+    ]
+
+    disponibilite_7j = db.execute("""
+        SELECT
+            COUNT(CASE WHEN resultat = 'Disponible' THEN 1 END) AS disponibles,
+            COUNT(*) AS total
+        FROM historique_supervision
+        WHERE date_verification >= datetime('now', '-7 days')
+    """).fetchone()
+
+    disponibilite_7j_total = (
+        0 if disponibilite_7j is None or disponibilite_7j["total"] == 0
+        else int((disponibilite_7j["disponibles"] / disponibilite_7j["total"]) * 100)
+    )
+
+    sla_7j = max(0, min(100, disponibilite_7j_total))
+    mttr_estime = (
+        0 if total_pannes == 0
+        else max(5, min(120, round((total_pannes * 12 + incidents_ouverts * 7) / max(1, total_retablissements + 1))))
+    )
+    vigilance = max(0, min(100, round(100 - (en_panne * 18 + incidents_ouverts * 4))))
+
+    service_health = [
+        {"nom": "Cœur de réseau", "charge": 82, "etat": "Nominal", "couleur": "blue"},
+        {"nom": "Accès LAN", "charge": 68, "etat": "Surveillance", "couleur": "amber"},
+        {"nom": "Sécurité", "charge": 91, "etat": "Nominal", "couleur": "green"},
+        {"nom": "Datacenter", "charge": 76, "etat": "Stable", "couleur": "blue"},
+    ]
+
+    sla_par_service = [
+        {"service": "Cœur de réseau", "sla": max(92, min(99, 100 - en_panne * 2)), "statut": "Nominal"},
+        {"service": "Accès LAN", "sla": max(88, min(98, 96 - incidents_ouverts)), "statut": "Monitoring"},
+        {"service": "Sécurité", "sla": max(95, min(100, 99 - max(0, en_panne - 1))), "statut": "Nominal"},
+        {"service": "Datacenter", "sla": max(90, min(99, 98 - max(0, total_pannes - 1))), "statut": "Stable"},
+    ]
+
+    alertes_rapides = [
+        {"service": "Cœur de réseau", "niveau": "Critique", "message": "Réseau cœur : latence élevée détectée", "etat": "Escalade"},
+        {"service": "Accès LAN", "niveau": "Avertissement", "message": "Concentration de trafic sur les accès utilisateurs", "etat": "Surveillance"},
+        {"service": "Sécurité", "niveau": "Information", "message": "Validation de règles d’accès terminée", "etat": "Normal"},
+    ]
+
+    if incidents_critiques_ouverts > 0:
+        alertes_rapides.insert(0, {
+            "service": "Ops center",
+            "niveau": "Critique",
+            "message": f"{incidents_critiques_ouverts} incident(s) critique(s) en attente d’intervention",
+            "etat": "Escalade"
+        })
+
+    automations = [
+        {"nom": "Vérification réseau", "etat": "Actif", "priorite": "Critique"},
+        {"nom": "Détection automatique", "etat": "Actif", "priorite": "Haute"},
+        {"nom": "Rétablissement assisté", "etat": "Préparé", "priorite": "Moyenne"},
+        {"nom": "Escalade opérateur", "etat": "Prêt", "priorite": "Critique"},
+    ]
+
+    site_cards = []
+    site_map = {}
+    for equipement in equipements:
+        site = equipement.get("vlan") or "Inconnu"
+        if site not in site_map:
+            site_map[site] = {
+                "site": site,
+                "total": 0,
+                "pannes": 0,
+                "disponibles": 0,
+                "priority": "Information",
+            }
+        site_map[site]["total"] += 1
+        if equipement.get("statut") == STATUT_EN_PANNE:
+            site_map[site]["pannes"] += 1
+        else:
+            site_map[site]["disponibles"] += 1
+
+    for site_data in site_map.values():
+        if site_data["pannes"] > 0:
+            site_data["priority"] = "Critique" if site_data["pannes"] >= 2 else "Avertissement"
+            site_data["state"] = "Incident"
+        elif site_data["disponibles"] == site_data["total"]:
+            site_data["priority"] = "Information"
+            site_data["state"] = "Nominal"
+        else:
+            site_data["priority"] = "Avertissement"
+            site_data["state"] = "Surveillance"
+        site_cards.append(site_data)
+
+    site_cards.sort(key=lambda item: ({"Critique": 0, "Avertissement": 1, "Information": 2}.get(item["priority"], 3), -item["pannes"], item["site"]))
+
+    risk_matrix = [
+        {
+            "service": "Couloir de core",
+            "impact": "Très élevé",
+            "score": 91,
+            "description": "Risque de saturation sur l’agrégation principale si la charge continue à croître.",
+            "action": "Réduire le trafic, confirmer les seuils d’alerte et préparer un plan de secours."
+        },
+        {
+            "service": "Accès LAN",
+            "impact": "Élevé",
+            "score": 74,
+            "description": "Les accès utilisateurs restent sous surveillance. Un trafic burst peut dégrader les performances.",
+            "action": "Contrôler les flux et vérifier les chemins de redondance."
+        },
+        {
+            "service": "Sécurité",
+            "impact": "Modéré",
+            "score": 43,
+            "description": "Validation des règles en cours et bon niveau global, mais vigilance sur les changements de configuration.",
+            "action": "Réaliser un audit de règles et valider les derniers changements."
+        },
+    ]
+
+    maintenance_plan = [
+        {
+            "nom": "Maintenance de tierce couche",
+            "quand": "Aujourd’hui, 18:00",
+            "statut": "Planifiée",
+            "description": "Mise à jour des seuils de supervision et calibration des règles de déclenchement."
+        },
+        {
+            "nom": "Audit de redondance",
+            "quand": "Demain, 09:30",
+            "statut": "Préparée",
+            "description": "Contrôle de la redondance du cœur réseau et validation des chemins alternatifs."
+        },
+        {
+            "nom": "Nettoyage de logs critiques",
+            "quand": "Lundi, 14:00",
+            "statut": "À planifier",
+            "description": "Rotation des journaux et consolidation des évènements de sécurité et de supervision."
+        },
+    ]
+
+    recommendations = [
+        "Renforcer la surveillance des segments VLAN 10 et 20 avant la prochaine vague de charge.",
+        "Préparer une réponse automatisée pour les incidents critiques de niveau 1.",
+        "Confirmer la disponibilité des chemins de secours sur le cœur de réseau."
+    ]
+
+    incident_timeline = [
+        {
+            "heure": "09:48",
+            "service": "Cœur de réseau",
+            "niveau": "Critique",
+            "message": "Latence sur les flux métropolitains",
+            "action": "Escalade prioritaire",
+        },
+        {
+            "heure": "10:15",
+            "service": "Accès LAN",
+            "niveau": "Avertissement",
+            "message": "Augmentation modérée des erreurs de transmission",
+            "action": "Surveillance active",
+        },
+        {
+            "heure": "11:02",
+            "service": "Sécurité",
+            "niveau": "Information",
+            "message": "Validation de nouveaux filtres appliquée",
+            "action": "Validation OK",
+        },
+    ]
+
+    action_queue = [
+        {"nom": "Tester la redondance core", "priorite": "Critique", "statut": "À lancer"},
+        {"nom": "Vérifier le plan de secours LAN", "priorite": "Haute", "statut": "Planifié"},
+        {"nom": "Confirmer la purge des journaux", "priorite": "Moyenne", "statut": "Programmé"},
+    ]
+
+    return {
+        "equipements": equipements,
+        "total": total,
+        "disponibles": disponibles,
+        "en_panne": en_panne,
+        "incidents_ouverts": incidents_ouverts,
+        "incidents_critiques_ouverts": incidents_critiques_ouverts,
+        "total_pannes": total_pannes,
+        "total_retablissements": total_retablissements,
+        "repartition_statuts": repartition_statuts,
+        "repartition_incidents": repartition_incidents,
+        "notifications_non_lues": notifications_non_lues,
+        "notifications_recentes": notifications_recentes,
+        "evolution_evenements": evolution_evenements,
+        "evenements_recents": evenements_recents,
+        "disponibilite_7j": disponibilite_7j_total,
+        "sla_7j": sla_7j,
+        "mttr_estime": mttr_estime,
+        "vigilance": vigilance,
+        "service_health": service_health,
+        "sla_par_service": sla_par_service,
+        "alertes_rapides": alertes_rapides,
+        "site_cards": site_cards,
+        "risk_matrix": risk_matrix,
+        "maintenance_plan": maintenance_plan,
+        "recommendations": recommendations,
+        "incident_timeline": incident_timeline,
+        "action_queue": action_queue,
+        "automations": automations,
+        "derniere_actualisation": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+    }
+
+
+@app.route("/api/tableau-de-bord")
+def api_tableau_de_bord():
+    with closing(connecter_db()) as db:
+        donnees = donnees_tableau_de_bord(db)
+    return jsonify(donnees)
+
+
+@app.route("/")
+def accueil():
+    recherche = request.args.get("recherche", "").strip()
+    statut_filtre = request.args.get("statut", "").strip()
+
+    with closing(connecter_db()) as db:
+        equipements = db.execute(
+            "SELECT * FROM equipements ORDER BY id"
+        ).fetchall()
+
+        conditions = []
+        parametres = []
+
+        if recherche:
+            conditions.append("(equipement LIKE ? OR message LIKE ?)")
+            terme = f"%{recherche}%"
+            parametres.extend([terme, terme])
+
+        if statut_filtre in ("Ouvert", STATUT_RESOLU):
+            conditions.append(SQL_STATUT)
+            parametres.append(statut_filtre)
+
+        sql = "SELECT * FROM incidents"
+        if conditions:
+            sql += SQL_WHERE + SQL_AND.join(conditions)
+        sql += " ORDER BY id DESC LIMIT 100"
+        incidents = db.execute(sql, parametres).fetchall()
+
+        donnees = donnees_tableau_de_bord(db)
+
+    return render_template(
+        "index.html",
+        equipements=equipements,
+        incidents=incidents,
+        recherche=recherche,
+        statut_filtre=statut_filtre,
+        total=donnees["total"],
+        disponibles=donnees["disponibles"],
+        en_panne=donnees["en_panne"],
+        incidents_ouverts=donnees["incidents_ouverts"],
+        incidents_critiques_ouverts=donnees["incidents_critiques_ouverts"],
+        total_pannes=donnees["total_pannes"],
+        total_retablissements=donnees["total_retablissements"],
+        evenements_recents=donnees["evenements_recents"],
+        repartition_statuts=donnees["repartition_statuts"],
+        repartition_incidents=donnees["repartition_incidents"],
+        notifications_non_lues=donnees["notifications_non_lues"],
+        notifications_recentes=donnees["notifications_recentes"],
+        evolution_evenements=donnees["evolution_evenements"],
+        disponibilite_7j=donnees["disponibilite_7j"],
+        sla_7j=donnees["sla_7j"],
+        mttr_estime=donnees["mttr_estime"],
+        vigilance=donnees["vigilance"],
+        service_health=donnees["service_health"],
+        sla_par_service=donnees["sla_par_service"],
+        alertes_rapides=donnees["alertes_rapides"],
+        site_cards=donnees["site_cards"],
+        risk_matrix=donnees["risk_matrix"],
+        maintenance_plan=donnees["maintenance_plan"],
+        recommendations=donnees["recommendations"],
+        incident_timeline=donnees["incident_timeline"],
+        action_queue=donnees["action_queue"],
+        automations=donnees["automations"],
+        donnees_derniere_actualisation=donnees["derniere_actualisation"],
+    )
+
+
+@app.route("/demo/panne/<int:identifiant>", methods=["POST"])
+def simuler_panne(identifiant):
+    maintenant = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+
+    with connecter_db() as db:
+        equipement = db.execute(
+            "SELECT * FROM equipements WHERE id = ?",
+            (identifiant,)
+        ).fetchone()
+
+        if equipement and equipement["statut"] != STATUT_EN_PANNE:
+            db.execute("""
+                UPDATE equipements
+                SET statut = ?, derniere_verification = ?
+                WHERE id = ?
+            """, (STATUT_EN_PANNE, maintenant, identifiant))
+
+            db.execute("""
+                INSERT INTO incidents
+                (equipement, message, niveau, date_creation, statut, priorite)
+                VALUES (?, ?, 'Critique', ?, 'Ouvert', 'Critique')
+            """, (
+                equipement["nom"],
+                "Panne simulée en mode démonstration",
+                maintenant
+            ))
+            creer_notification(
+                equipement["id"],
+                equipement["nom"],
+                "Panne détectée",
+                "Une panne a été détectée sur cet équipement.",
+                "Critique",
+                db=db
+            )
+            flash(f"Panne simulée pour {equipement['nom']}.", "warning")
+        elif equipement:
+            flash(f"{equipement['nom']} est déjà en panne.", "info")
+        else:
+            flash(MESSAGE_EQUIPEMENT_ABSENT, "warning")
+
+    return redirect(url_for("accueil"))
+
+
+@app.route("/demo/retablir/<int:identifiant>", methods=["POST"])
+def retablir_equipement(identifiant):
+    maintenant = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+
+    with connecter_db() as db:
+        equipement = db.execute(
+            "SELECT * FROM equipements WHERE id = ?",
+            (identifiant,)
+        ).fetchone()
+
+        if equipement and equipement["statut"] == STATUT_EN_PANNE:
+            db.execute("""
+                UPDATE equipements
+                SET statut = 'Disponible', derniere_verification = ?
+                WHERE id = ?
+            """, (maintenant, identifiant))
+
+            db.execute("""
+                UPDATE incidents
+                SET statut = ?, date_resolution = ?
+                WHERE equipement = ? AND statut = 'Ouvert'
+            """, (STATUT_RESOLU, maintenant, equipement["nom"]))
+
+            db.execute("""
+                INSERT INTO incidents
+                (equipement, message, niveau, date_creation, statut, priorite)
+                VALUES (?, ?, 'Information', ?, ?, 'Faible')
+            """, (
+                equipement["nom"],
+                "Équipement rétabli en mode démonstration",
+                maintenant,
+                STATUT_RESOLU
+            ))
+            creer_notification(
+                equipement["id"],
+                equipement["nom"],
+                "Équipement rétabli",
+                "L'équipement est de nouveau disponible.",
+                "Information",
+                db=db
+            )
+            flash(f"{equipement['nom']} a été rétabli.", "success")
+        elif equipement:
+            flash(f"{equipement['nom']} est déjà disponible.", "info")
+        else:
+            flash(MESSAGE_EQUIPEMENT_ABSENT, "warning")
+
+    return redirect(url_for("accueil"))
+@app.route("/demo/alerte-rapide", methods=["POST"])
+def alerte_rapide():
+    with closing(connecter_db()) as db:
+        equipement = db.execute(
+            "SELECT * FROM equipements WHERE statut = 'Disponible' ORDER BY id LIMIT 1"
+        ).fetchone()
+        if equipement is None:
+            flash("Aucun équipement disponible pour déclencher une alerte rapide.", "info")
+            return redirect(url_for("accueil"))
+
+        traiter_changement_etat(equipement["id"], STATUT_EN_PANNE, "Alerte rapide déclenchée par l’opérateur")
+        flash(f"Alerte rapide déclenchée sur {equipement['nom']}.", "warning")
+        enregistrer_activite(
+            "alerte",
+            "Alerte rapide déclenchée",
+            f"Escalade opérateur sur {equipement['nom']} par action manuelle",
+            source="interface",
+        )
+    return redirect(url_for("accueil"))
+
+
+@app.route("/demo/escalade-automatique", methods=["POST"])
+def escalade_automatique():
+    with closing(connecter_db()) as db:
+        incident = db.execute(
+            "SELECT * FROM incidents WHERE statut = 'Ouvert' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if incident is None:
+            flash("Aucune alerte active à escalader pour le moment.", "info")
+            return redirect(url_for("accueil"))
+
+        db.execute(
+            "INSERT INTO notifications (equipement_nom, titre, message, niveau, date_creation, lu) VALUES (?, ?, ?, 'Critique', ?, 0)",
+            (
+                incident["equipement"],
+                "Escalade automatique",
+                f"Escalade prioritaire déclenchée pour {incident['equipement']} : {incident['message']}",
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            )
+        )
+        enregistrer_activite(
+            "escalade",
+            "Escalade automatisée déclenchée",
+            f"Incident {incident['id']} sur {incident['equipement']} remis en priorité critique",
+            source="automatisme",
+        )
+        flash("Escalade automatique déclenchée vers l’équipe d’intervention.", "warning")
+    return redirect(url_for("accueil"))
+
+
+@app.route("/verifier", methods=["POST"])
+def verifier_reseau():
+    enregistrer_activite(
+        "verification",
+        "Vérification manuelle du réseau lancée",
+        "Démarrage d'une vérification complète depuis l'interface NetWatch",
+        source="interface",
+    )
+
+    with connecter_db() as db:
+        equipements = db.execute(
+            "SELECT id, nom, ip, mode FROM equipements ORDER BY id"
+        ).fetchall()
+
+    repondent = 0
+    ne_repondent_pas = 0
+    verification_impossible = 0
+
+    for eq in equipements:
+        mode = eq["mode"] or "DEMO"
+        try:
+            if platform.system().lower() == "windows":
+                commande = [
+                    "ping", "-n", "1", "-w", "1000", eq["ip"]
+                ]
+            else:
+                commande = [
+                    "ping", "-c", "1", "-W", "1", eq["ip"]
+                ]
+
+            resultat_ping = subprocess.run(
+                commande,
+                capture_output=True,
+                text=True,
+                timeout=3
+            )
+
+            if resultat_ping.returncode == 0:
+                resultat = "Réponse reçue"
+                detail = "L'adresse IP répond au ping depuis l'hôte."
+                repondent += 1
+                flash(
+                    f'{eq["nom"]} ({eq["ip"]}) : répond au ping depuis cet hôte.',
+                    "success"
+                )
+            else:
+                resultat = "Aucune réponse"
+                detail = (
+                    "Aucune réponse au ping depuis cet hôte. "
+                    "Cela ne détermine pas l'état d'un équipement simulé."
+                )
+                ne_repondent_pas += 1
+                flash(
+                    f'{eq["nom"]} ({eq["ip"]}) : aucune réponse au ping depuis cet hôte. '
+                    "Cela ne détermine pas l'état d'un équipement simulé.",
+                    "warning"
+                )
+
+        except (subprocess.TimeoutExpired, OSError) as erreur:
+            resultat = "Vérification impossible"
+            detail = str(erreur)
+            verification_impossible += 1
+            flash(f'{eq["nom"]} : vérification impossible.', "warning")
+
+        enregistrer_verification(eq, resultat, mode, detail)
+
+    flash(
+        f"Vérification terminée : {repondent} réponse(s), "
+        f"{ne_repondent_pas} sans réponse, "
+        f"{verification_impossible} vérification(s) impossible(s).",
+        "info"
+    )
+    enregistrer_activite(
+        "verification",
+        "Vérification manuelle terminée",
+        f"Réponses reçues : {repondent} | Sans réponse : {ne_repondent_pas} | Vérifications impossibles : {verification_impossible}",
+        source="interface",
+    )
+
+    return redirect(url_for("accueil"))
+@app.route("/incidents/resoudre/<int:incident_id>", methods=["POST"])
+def resoudre_incident(incident_id):
+    maintenant = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+
+    with connecter_db() as db:
+        incident = db.execute(
+            "SELECT * FROM incidents WHERE id = ?",
+            (incident_id,)
+        ).fetchone()
+
+        if incident is None:
+            flash("Incident introuvable.", "warning")
+
+        elif incident["statut"] == STATUT_RESOLU:
+            flash("Cet incident est déjà résolu.", "info")
+
+        else:
+            equipement = db.execute(
+                "SELECT statut FROM equipements WHERE nom = ?",
+                (incident["equipement"],)
+            ).fetchone()
+
+            # Ne pas clôturer un incident de panne
+            # si l'équipement est toujours en panne.
+            panne_non_retablie = (
+                equipement is not None
+                and equipement["statut"] == STATUT_EN_PANNE
+                and "Panne simulée" in incident["message"]
+            )
+
+            if panne_non_retablie:
+                flash(
+                    "Rétablis d'abord l'équipement avant de clôturer "
+                    "cet incident de panne.",
+                    "warning"
+                )
+            else:
+                db.execute("""
+                    UPDATE incidents
+                    SET statut = ?, date_resolution = ?
+                    WHERE id = ?
+                """, (STATUT_RESOLU, maintenant, incident_id))
+
+                flash("Incident marqué comme résolu.", "success")
+
+    return redirect(url_for("gestion_incidents"))
+
+
+@app.route("/incidents")
+def gestion_incidents():
+    recherche = request.args.get("recherche", "").strip()
+    statut_filtre = request.args.get("statut", "").strip()
+    niveau_filtre = request.args.get("niveau", "").strip()
+
+    conditions = []
+    parametres = []
+
+    if recherche:
+        conditions.append("(equipement LIKE ? OR message LIKE ?)")
+        terme = f"%{recherche}%"
+        parametres.extend([terme, terme])
+
+    if statut_filtre in ("Ouvert", STATUT_RESOLU):
+        conditions.append(SQL_STATUT)
+        parametres.append(statut_filtre)
+
+    if niveau_filtre in ("Critique", "Avertissement", "Information"):
+        conditions.append("niveau = ?")
+        parametres.append(niveau_filtre)
+
+    sql = "SELECT * FROM incidents"
+    if conditions:
+        sql += SQL_WHERE + SQL_AND.join(conditions)
+    sql += " ORDER BY id DESC"
+
+    with connecter_db() as db:
+        incidents = db.execute(sql, parametres).fetchall()
+        total = db.execute(
+            "SELECT COUNT(*) FROM incidents"
+        ).fetchone()[0]
+        ouverts = db.execute(
+            "SELECT COUNT(*) FROM incidents WHERE statut = 'Ouvert'"
+        ).fetchone()[0]
+        resolus = db.execute(
+            "SELECT COUNT(*) FROM incidents WHERE statut = ?",
+            (STATUT_RESOLU,)
+        ).fetchone()[0]
+        critiques_ouverts = db.execute("""
+            SELECT COUNT(*) FROM incidents
+            WHERE statut = 'Ouvert' AND niveau = 'Critique'
+        """).fetchone()[0]
+
+    return render_template(
+        "incidents.html",
+        incidents=incidents,
+        total=total,
+        ouverts=ouverts,
+        resolus=resolus,
+        critiques_ouverts=critiques_ouverts,
+        recherche=recherche,
+        statut_filtre=statut_filtre,
+        niveau_filtre=niveau_filtre
+    )
+
+
+@app.route("/equipements", endpoint="liste_equipements")
+@app.route("/equipements")
+def gestion_equipements():
+    recherche = request.args.get("recherche", "").strip()
+    statut_filtre = request.args.get("statut", "").strip()
+    type_filtre = request.args.get("type", "").strip()
+
+    conditions = []
+    parametres = []
+
+    if recherche:
+        conditions.append("(nom LIKE ? OR ip LIKE ? OR type LIKE ? OR vlan LIKE ?)")
+        terme = f"%{recherche}%"
+        parametres.extend([terme, terme, terme, terme])
+
+    if statut_filtre in ("Disponible", STATUT_EN_PANNE):
+        conditions.append(SQL_STATUT)
+        parametres.append(statut_filtre)
+
+    with connecter_db() as db:
+        types_equipements = [
+            ligne[0] for ligne in db.execute(
+                "SELECT DISTINCT type FROM equipements ORDER BY type"
+            ).fetchall()
+        ]
+
+        if type_filtre in types_equipements:
+            conditions.append("type = ?")
+            parametres.append(type_filtre)
+        else:
+            type_filtre = ""
+
+        sql = "SELECT * FROM equipements"
+        if conditions:
+            sql += SQL_WHERE + SQL_AND.join(conditions)
+        sql += " ORDER BY id"
+        equipements = db.execute(sql, parametres).fetchall()
+
+        total = db.execute(
+            "SELECT COUNT(*) FROM equipements"
+        ).fetchone()[0]
+        disponibles = db.execute(
+            "SELECT COUNT(*) FROM equipements WHERE statut = 'Disponible'"
+        ).fetchone()[0]
+        en_panne = db.execute(
+            "SELECT COUNT(*) FROM equipements WHERE statut = ?",
+            (STATUT_EN_PANNE,)
+        ).fetchone()[0]
+
+    return render_template(
+        "equipements.html",
+        equipements=equipements,
+        types_equipements=types_equipements,
+        recherche=recherche,
+        statut_filtre=statut_filtre,
+        type_filtre=type_filtre,
+        total=total,
+        disponibles=disponibles,
+        en_panne=en_panne
+    )
+
+
+def erreurs_equipement(valeurs, types, vlans):
+    erreurs = []
+    if not valeurs["nom"] or len(valeurs["nom"]) > 100:
+        erreurs.append("Le nom est obligatoire et limité à 100 caractères.")
+    if valeurs["type"] not in types:
+        erreurs.append("Sélectionne un type d'équipement valide.")
+    try:
+        ipaddress.ip_address(valeurs["ip"])
+    except ValueError:
+        erreurs.append("Saisis une adresse IP valide.")
+    if valeurs["vlan"] not in vlans:
+        erreurs.append("Sélectionne un VLAN ou réseau valide.")
+    return erreurs
+
+
+def enregistrer_equipement(valeurs):
+    try:
+        with connecter_db() as db:
+            doublon = db.execute(
+                "SELECT 1 FROM equipements WHERE nom = ? COLLATE NOCASE",
+                (valeurs["nom"],)
+            ).fetchone()
+            if doublon:
+                return False
+
+            db.execute("""
+                INSERT INTO equipements
+                (nom, type, ip, vlan, statut, mode)
+                VALUES (?, ?, ?, ?, 'Disponible', 'DEMO')
+            """, (
+                valeurs["nom"],
+                valeurs["type"],
+                valeurs["ip"],
+                valeurs["vlan"]
+            ))
+    except sqlite3.IntegrityError:
+        return False
+    return True
+
+
+def mettre_a_jour_equipement(equipement_id, ancien_nom, valeurs):
+    try:
+        with connecter_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            doublon = db.execute("""
+                SELECT 1 FROM equipements
+                WHERE nom = ? COLLATE NOCASE AND id != ?
+            """, (valeurs["nom"], equipement_id)).fetchone()
+            if doublon:
+                return False
+
+            db.execute("""
+                UPDATE equipements
+                SET nom = ?, type = ?, ip = ?, vlan = ?
+                WHERE id = ?
+            """, (
+                valeurs["nom"],
+                valeurs["type"],
+                valeurs["ip"],
+                valeurs["vlan"],
+                equipement_id
+            ))
+
+            if ancien_nom != valeurs["nom"]:
+                db.execute(
+                    "UPDATE incidents SET equipement = ? WHERE equipement = ?",
+                    (valeurs["nom"], ancien_nom)
+                )
+    except sqlite3.IntegrityError:
+        return False
+    return True
+
+
+def supprimer_equipement_db(equipement_id):
+    with connecter_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        equipement = db.execute(
+            "SELECT nom FROM equipements WHERE id = ?",
+            (equipement_id,)
+        ).fetchone()
+        if equipement is None:
+            return "missing"
+
+        nombre_incidents = db.execute(
+            "SELECT COUNT(*) FROM incidents WHERE equipement = ?",
+            (equipement["nom"],)
+        ).fetchone()[0]
+        if nombre_incidents:
+            return "has_incidents"
+
+        db.execute("DELETE FROM equipements WHERE id = ?", (equipement_id,))
+    return "deleted"
+
+
+@app.route("/equipements/ajouter", methods=["GET", "POST"])
+def ajouter_equipement():
+    valeurs = {"nom": "", "type": "", "ip": "", "vlan": ""}
+
+    if request.method == "POST":
+        valeurs = {
+            champ: request.form.get(champ, "").strip()
+            for champ in valeurs
+        }
+        erreurs = erreurs_equipement(valeurs, TYPES_EQUIPEMENTS, VLANS_AUTORISES)
+        for erreur in erreurs:
+            flash(erreur, "warning")
+
+        if not erreurs:
+            if enregistrer_equipement(valeurs):
+                flash("Équipement ajouté à l'inventaire.", "success")
+                return redirect(url_for("liste_equipements"))
+            flash("Un équipement porte déjà ce nom.", "warning")
+
+    return render_template(
+        "ajouter_equipement.html",
+        valeurs=valeurs,
+        types=TYPES_EQUIPEMENTS,
+        vlans=VLANS_AUTORISES
+    )
+
+
+@app.route("/equipements/modifier/<int:equipement_id>", methods=["GET", "POST"])
+def modifier_equipement(equipement_id):
+    with connecter_db() as db:
+        equipement = db.execute(
+            """SELECT id, nom, type, ip, vlan, statut, mode,
+                      derniere_verification
+               FROM equipements WHERE id = ?""",
+            (equipement_id,)
+        ).fetchone()
+
+    if equipement is None:
+        flash(MESSAGE_EQUIPEMENT_ABSENT, "warning")
+        return redirect(url_for("liste_equipements"))
+
+    valeurs = {
+        champ: equipement[champ]
+        for champ in ("nom", "type", "ip", "vlan")
+    }
+
+    if request.method == "POST":
+        valeurs = {
+            champ: request.form.get(champ, "").strip()
+            for champ in valeurs
+        }
+        erreurs = erreurs_equipement(
+            valeurs,
+            TYPES_EQUIPEMENTS,
+            VLANS_AUTORISES
+        )
+        for erreur in erreurs:
+            flash(erreur, "warning")
+
+        if not erreurs:
+            if mettre_a_jour_equipement(
+                equipement_id,
+                equipement["nom"],
+                valeurs
+            ):
+                flash("Équipement modifié. Son état et son historique sont conservés.", "success")
+                return redirect(url_for("liste_equipements"))
+            flash("Un autre équipement porte déjà ce nom.", "warning")
+
+    return render_template(
+        "modifier_equipement.html",
+        equipement=equipement,
+        valeurs=valeurs,
+        types=TYPES_EQUIPEMENTS,
+        vlans=VLANS_AUTORISES
+    )
+
+
+@app.route("/equipements/supprimer/<int:equipement_id>", methods=["POST"])
+def supprimer_equipement(equipement_id):
+    resultat = supprimer_equipement_db(equipement_id)
+    if resultat == "missing":
+        flash(MESSAGE_EQUIPEMENT_ABSENT, "warning")
+    elif resultat == "has_incidents":
+        flash(
+            "Suppression refusée : cet équipement possède un historique "
+            "d'incidents. Les données ont été conservées.",
+            "warning"
+        )
+    else:
+        flash("Équipement supprimé avec succès.", "success")
+    return redirect(url_for("liste_equipements"))
+
+
+@app.route("/equipements/<int:equipement_id>")
+def detail_equipement(equipement_id):
+    with connecter_db() as db:
+        equipement = db.execute(
+            """SELECT id, nom, type, ip, vlan, statut, mode,
+                      derniere_verification
+               FROM equipements WHERE id = ?""",
+            (equipement_id,)
+        ).fetchone()
+
+        if equipement is not None:
+            incidents = db.execute("""
+                SELECT * FROM incidents
+                WHERE equipement = ?
+                ORDER BY id DESC
+            """, (equipement["nom"],)).fetchall()
+
+    if equipement is None:
+        flash("Aucun équipement ne correspond à cet identifiant.", "warning")
+        return redirect(url_for("accueil"))
+
+    total_incidents = len(incidents)
+    incidents_ouverts = sum(
+        1 for incident in incidents
+        if incident["statut"] == "Ouvert"
+    )
+
+    return render_template(
+        "detail_equipement.html",
+        equipement=equipement,
+        incidents=incidents,
+        total_incidents=total_incidents,
+        incidents_ouverts=incidents_ouverts
+    )
+
+
+if __name__ == "__main__":
+    initialiser_db()
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")

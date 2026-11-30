@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NetWatch | Gestion des incidents</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link active" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">▤ Interventions</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        Laboratoire réseau
+        <small>Mode démonstration</small>
+    </div>
+</aside>
+
+<main class="main incident-page">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <div class="flash-container">
+                {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    {% endwith %}
+
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">CENTRE DE SUPERVISION</p>
+            <h1>Gestion des incidents</h1>
+            <p class="subtitle">Recherche, suivi et traitement des événements.</p>
+        </div>
+        <div class="mode-badge">● MODE DÉMO</div>
+    </header>
+
+    <div class="incident-toplinks">
+        <a href="{{ url_for('accueil') }}">← Retour au tableau de bord</a>
+    </div>
+
+    <section class="stats incident-cards">
+        <article class="stat-card">
+            <p>Total des incidents</p>
+            <h2>{{ total }}</h2>
+        </article>
+        <article class="stat-card">
+            <p>Incidents ouverts</p>
+            <h2 class="orange">{{ ouverts }}</h2>
+        </article>
+        <article class="stat-card">
+            <p>Incidents résolus</p>
+            <h2 class="green">{{ resolus }}</h2>
+        </article>
+        <article class="stat-card">
+            <p>Critiques ouverts</p>
+            <h2 class="red">{{ critiques_ouverts }}</h2>
+        </article>
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Journal des incidents</h2>
+                <p>{{ incidents|length }} résultat(s) selon les filtres sélectionnés</p>
+            </div>
+        </div>
+
+        <form method="GET" action="{{ url_for('gestion_incidents') }}"
+              class="incident-filters">
+            <label class="sr-only" for="incident-search">
+                Rechercher un équipement ou un message
+            </label>
+            <input id="incident-search" type="search" name="recherche"
+                   value="{{ recherche }}"
+                   placeholder="Rechercher un équipement ou un message">
+
+            <label class="sr-only" for="incident-status">Filtrer par statut</label>
+            <select id="incident-status" name="statut">
+                <option value="">Tous les statuts</option>
+                <option value="Ouvert" {% if statut_filtre == 'Ouvert' %}selected{% endif %}>Ouverts</option>
+                <option value="Résolu" {% if statut_filtre == 'Résolu' %}selected{% endif %}>Résolus</option>
+            </select>
+
+            <label class="sr-only" for="incident-level">Filtrer par niveau</label>
+            <select id="incident-level" name="niveau">
+                <option value="">Tous les niveaux</option>
+                <option value="Critique" {% if niveau_filtre == 'Critique' %}selected{% endif %}>Critique</option>
+                <option value="Avertissement" {% if niveau_filtre == 'Avertissement' %}selected{% endif %}>Avertissement</option>
+                <option value="Information" {% if niveau_filtre == 'Information' %}selected{% endif %}>Information</option>
+            </select>
+
+            <button class="btn-success" type="submit">Filtrer</button>
+            <a class="btn-secondary" href="{{ url_for('gestion_incidents') }}">Réinitialiser</a>
+        </form>
+
+        {% if incidents %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>N°</th>
+                        <th>Date</th>
+                        <th>Équipement</th>
+                        <th>Événement</th>
+                        <th>Niveau</th>
+                        <th>Priorité</th>
+                        <th>Statut</th>
+                        <th>Technicien</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for incident in incidents %}
+                    <tr>
+                        <td>#{{ incident.id }}</td>
+                        <td>{{ incident.date_creation }}</td>
+                        <td><strong>{{ incident.equipement }}</strong></td>
+                        <td>{{ incident.message }}</td>
+                        <td>
+                            {% if incident.niveau == 'Critique' %}
+                                <span class="incident-level incident-level-critical">Critique</span>
+                            {% elif incident.niveau == 'Avertissement' %}
+                                <span class="incident-level incident-level-warning">Avertissement</span>
+                            {% else %}
+                                <span class="incident-level incident-level-info">{{ incident.niveau }}</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ incident.priorite }}</td>
+                        <td>
+                            {% if incident.statut == 'Ouvert' %}
+                                <span class="status down">● Ouvert</span>
+                            {% else %}
+                                <span class="status up">● Résolu</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ incident.technicien_assigne or "Non assigné" }}</td>
+                        <td>
+                            <a class="btn-secondary intervention-open"
+                               href="{{ url_for('detail_intervention', incident_id=incident.id) }}">
+                                Intervention
+                            </a>
+                            {% if incident.statut == 'Ouvert' and session.get('role') in ['Admin', 'Technicien'] %}
+                                <form class="incident-action" method="POST"
+                                      action="{{ url_for('resoudre_incident', incident_id=incident.id) }}">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                    <button class="btn-success" type="submit">Marquer résolu</button>
+                                </form>
+                            {% elif incident.statut != 'Ouvert' %}
+                                <span>Traitement terminé</span>
+                            {% else %}
+                                <span class="status up">Lecture seule</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty">
+            <h3>Aucun incident trouvé</h3>
+            <p>Modifie les filtres ou réinitialise la recherche.</p>
+        </div>
+        {% endif %}
+    </section>
+
+    <footer>NetWatch · Gestion des incidents · Prototype pédagogique</footer>
+</main>
+</body>
+</html>

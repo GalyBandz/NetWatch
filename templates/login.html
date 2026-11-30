@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Connexion | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <div class="auth-shell">
+        <div class="auth-layout">
+            <aside class="auth-side-panel">
+                <div class="auth-brand">Net<span>Watch</span></div>
+                <p class="eyebrow eyebrow-light">SOC / SUPERVISION RÉSEAU</p>
+                <h1>Surveillance intelligente du parc réseau</h1>
+                <p class="auth-subtitle">
+                    Centralisez les incidents, la disponibilité, les alertes et la performance de vos équipements.
+                </p>
+
+                <div class="signal-grid">
+                    <div class="signal-tile">
+                        <span>Disponibilité</span>
+                        <strong>99.9%</strong>
+                    </div>
+                    <div class="signal-tile">
+                        <span>Incidents</span>
+                        <strong>02</strong>
+                    </div>
+                    <div class="signal-tile">
+                        <span>Équipements</span>
+                        <strong>08</strong>
+                    </div>
+                    <div class="signal-tile">
+                        <span>Alerting</span>
+                        <strong>Live</strong>
+                    </div>
+                </div>
+
+                <div class="auth-security">
+                    <span class="security-badge">Secure mode</span>
+                    <small>Authentification + journal d’audit</small>
+                </div>
+            </aside>
+
+            <div class="auth-card">
+                <div class="auth-header-row">
+                    <div class="auth-brand auth-brand-inline">Net<span>Watch</span></div>
+                    <span class="status-pill small-pill"><span class="pulse"></span> Ready</span>
+                </div>
+                <h2>Connexion</h2>
+                <p class="auth-subtitle">Accédez à la supervision réseau et aux interventions.</p>
+
+                {% with messages = get_flashed_messages(with_categories=true) %}
+                    {% if messages %}
+                        <div class="flash-container auth-flash">
+                            {% for categorie, message in messages %}
+                                <div class="flash-message {{ categorie }}">{{ message }}</div>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+                {% endwith %}
+
+                <form method="POST" class="auth-form">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+                    <div class="field">
+                        <label for="nom_utilisateur">Identifiant</label>
+                        <input id="nom_utilisateur" type="text" name="nom_utilisateur" required autocomplete="username">
+                    </div>
+
+                    <div class="field">
+                        <label for="mot_de_passe">Mot de passe</label>
+                        <input id="mot_de_passe" type="password" name="mot_de_passe" required autocomplete="current-password">
+                    </div>
+
+                    <button type="submit" class="btn-primary btn-full">Se connecter</button>
+                </form>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
