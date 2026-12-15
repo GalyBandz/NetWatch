@@ -1,22 +1,21 @@
+import logging
 import platform
-import sqlite3
+import smtplib
 import subprocess
 import time
-from datetime import datetime
-from pathlib import Path
+from contextlib import closing
+from datetime import datetime, timedelta
 
 import app as app_module
+from alertes_externes import ConfigurationAlerteInvalide, envoyer_alerte
+from sondes_hybrides import sonder_service
 
-BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "supervision.db"
 INTERVALLE = 60
+LOGGER = logging.getLogger("netwatch.alertes")
 
 
 def connecter_db():
-    connexion = sqlite3.connect(DB_PATH)
-    connexion.row_factory = sqlite3.Row
-    connexion.execute("PRAGMA foreign_keys = ON")
-    return connexion
+    return app_module.connecter_db()
 
 
 def verifier_ip(ip):
@@ -98,25 +97,119 @@ def cycle_verification():
 
     if not equipements:
         print("Aucun équipement en mode REAL. Le moteur attend le prochain cycle.")
-        print("===== FIN DU CYCLE =====")
-        return
+    else:
+        for equipement in equipements:
+            est_accessible = verifier_ip(equipement["ip"])
+            resultat = "Disponible" if est_accessible else "Indisponible"
+            detail = (
+                "Réponse du ping reçue depuis la machine locale."
+                if est_accessible
+                else "Aucune réponse du ping depuis la machine locale."
+            )
 
-    for equipement in equipements:
-        est_accessible = verifier_ip(equipement["ip"])
-        resultat = "Disponible" if est_accessible else "Indisponible"
-        detail = (
-            "Réponse du ping reçue depuis la machine locale."
-            if est_accessible
-            else "Aucune réponse du ping depuis la machine locale."
-        )
+            enregistrer_verification(equipement, resultat, "REAL", detail)
+            appliquer_etat_reel(equipement, est_accessible)
+            print(
+                f"- {equipement['nom']} ({equipement['ip']}) -> {resultat}"
+            )
 
-        enregistrer_verification(equipement, resultat, "REAL", detail)
-        appliquer_etat_reel(equipement, est_accessible)
-        print(
-            f"- {equipement['nom']} ({equipement['ip']}) -> {resultat}"
-        )
+    cycle_sondes_hybrides()
 
     print("===== FIN DU CYCLE =====")
+
+
+def cycle_sondes_hybrides():
+    with closing(connecter_db()) as db:
+        services = db.execute(
+            "SELECT id, nom, type_sonde, cible FROM services_surveillance ORDER BY id"
+        ).fetchall()
+
+    for service in services:
+        statut, detail = sonder_service(service["type_sonde"], service["cible"])
+        app_module.traiter_resultat_sonde(service, statut, detail)
+        print(
+            f"- Sonde {service['nom']} ({service['type_sonde']}) "
+            f"-> {statut} : {detail}"
+        )
+
+
+def traiter_file_alertes():
+    maintenant = datetime.now()
+    maintenant_sql = maintenant.strftime("%Y-%m-%d %H:%M:%S")
+    with closing(app_module.connecter_db()) as db:
+        alertes = db.execute(
+            """
+            SELECT id, canal, destinataire, titre, message, tentatives
+            FROM alertes_externes
+            WHERE statut = 'pending'
+              AND prochaine_tentative <= ?
+            ORDER BY id
+            LIMIT 20
+            """,
+            (maintenant_sql,),
+        ).fetchall()
+
+    for alerte in alertes:
+        try:
+            envoyer_alerte(
+                alerte["canal"],
+                alerte["destinataire"],
+                alerte["titre"],
+                alerte["message"],
+            )
+        except (
+            ConfigurationAlerteInvalide,
+            OSError,
+            RuntimeError,
+            smtplib.SMTPException,
+            ValueError,
+        ) as erreur:
+            tentatives = alerte["tentatives"] + 1
+            statut = "failed" if tentatives >= 5 else "pending"
+            delai = min(60 * (2 ** (tentatives - 1)), 3600)
+            prochaine_tentative = (
+                maintenant + timedelta(seconds=delai)
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            with closing(app_module.connecter_db()) as db:
+                with db:
+                    db.execute(
+                        """
+                        UPDATE alertes_externes
+                        SET statut = ?, tentatives = ?, prochaine_tentative = ?,
+                            dernier_erreur = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            statut,
+                            tentatives,
+                            prochaine_tentative,
+                            str(erreur)[:1000],
+                            alerte["id"],
+                        ),
+                    )
+            LOGGER.error(
+                "Échec de l’alerte externe id=%s canal=%s tentative=%s/%s : %s",
+                alerte["id"],
+                alerte["canal"],
+                tentatives,
+                5,
+                erreur,
+            )
+        else:
+            with closing(app_module.connecter_db()) as db:
+                with db:
+                    db.execute(
+                        """
+                        UPDATE alertes_externes
+                        SET statut = 'sent', tentatives = tentatives + 1,
+                            dernier_erreur = NULL, envoye_le = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            alerte["id"],
+                        ),
+                    )
 
 
 def main():
@@ -126,6 +219,7 @@ def main():
 
     while True:
         cycle_verification()
+        traiter_file_alertes()
         time.sleep(INTERVALLE)
 
 

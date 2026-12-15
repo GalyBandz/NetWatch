@@ -43,19 +43,19 @@
 
     <section class="page-insights">
         <article class="insight-item">
-            <span class="mini-label">Pannes</span>
-            <strong>{{ total_pannes }}</strong>
-            <small>événements enregistrés</small>
+            <span class="mini-label">Disponibilité observée</span>
+            <strong>{{ (disponibilite|string + '%') if disponibilite is not none else 'N/D' }}</strong>
+            <small>{{ controles_reels }} vérification(s) réelle(s) · le mode démo est exclu</small>
         </article>
         <article class="insight-item">
-            <span class="mini-label">Rétablissements</span>
-            <strong>{{ total_retablissements }}</strong>
-            <small>services rétablis</small>
+            <span class="mini-label">Temps moyen de rétablissement</span>
+            <strong>{{ (temps_retablissement_moyen|string + ' min') if temps_retablissement_moyen is not none else 'N/D' }}</strong>
+            <small>{{ total_retablissements }} rétablissement(s) mesuré(s)</small>
         </article>
         <article class="insight-item">
-            <span class="mini-label">SLA</span>
-            <strong>{{ 100 - incidents_ouverts if incidents_ouverts < 100 else 0 }}%</strong>
-            <small>performance cible</small>
+            <span class="mini-label">Indisponibilité cumulée</span>
+            <strong>{{ indisponibilite_minutes }} min</strong>
+            <small>calculée depuis les événements de panne/rétablissement</small>
         </article>
     </section>
 
@@ -83,8 +83,8 @@
             Période analysée : du {{ date_debut }} au {{ date_fin }}
         </p>
         <p class="report-notice">
-            Les statistiques proviennent des événements enregistrés dans SQLite.
-            Les données du mode démonstration ne prouvent pas une connectivité réelle.
+            La disponibilité est le ratio de réponses reçues sur les contrôles du mode REAL.
+            Le MTTR ne couvre que les pannes ayant un événement de rétablissement enregistré.
         </p>
     </section>
 
@@ -98,12 +98,16 @@
             <h2 class="green">{{ total_retablissements }}</h2>
         </article>
         <article class="report-card">
-            <span>Incidents actuellement ouverts</span>
-            <h2 class="orange">{{ incidents_ouverts }}</h2>
+            <span>Vérifications réelles sur la période</span>
+            <h2>{{ controles_reels }}</h2>
         </article>
         <article class="report-card">
             <span>Équipements enregistrés</span>
             <h2>{{ total_equipements }}</h2>
+        </article>
+        <article class="report-card">
+            <span>Incidents actuellement ouverts</span>
+            <h2 class="orange">{{ incidents_ouverts }}</h2>
         </article>
     </section>
 

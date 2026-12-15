@@ -77,6 +77,7 @@
                         <option value="Admin">Admin</option>
                         <option value="Technicien">Technicien</option>
                         <option value="Consultation">Consultation</option>
+                        <option value="Direction">Direction</option>
                     </select>
                 </div>
                 <div class="field">
@@ -132,7 +133,7 @@
                                   class="user-action-form">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <select name="role" aria-label="Rôle de {{ utilisateur['nom_utilisateur'] }}">
-                                    {% for role in ['Admin', 'Technicien', 'Consultation'] %}
+                                    {% for role in ['Admin', 'Technicien', 'Consultation', 'Direction'] %}
                                     <option value="{{ role }}"
                                         {% if utilisateur["role"] == role %}selected{% endif %}>
                                         {{ role }}

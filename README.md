@@ -8,9 +8,12 @@ NetWatch est une application locale de supervision réseau construite avec Flask
 
 - Tableau de bord avec indicateurs, graphiques et alertes
 - Gestion des équipements, incidents, interventions et notifications
-- Rôles `Admin`, `Technicien` et `Consultation`
+- Rôles `Admin`, `Technicien`, `Consultation` et `Direction` (lecture seule)
 - Protection CSRF des opérations de formulaire
 - Rapports PDF et CSV
+- Découverte ICMP des réseaux privés RFC1918 autorisés (maximum 256 adresses)
+- Sondes configurables de joignabilité VPN, résolution DNS et expiration TLS
+- Indicateurs de disponibilité sur les contrôles réels et MTTR dans les rapports
 - Journal d’activité filtrable et exportable
 - Sauvegardes SQLite téléchargeables et restauration validée
 - Moteur de supervision des équipements configurés en mode `REAL`
@@ -47,6 +50,50 @@ python moteur_supervision.py
 ```
 
 Le moteur ne pingue que les équipements dont le mode est `REAL`. Les vérifications nécessitent une connectivité réseau réelle depuis la machine qui exécute NetWatch.
+
+La page **Équipements → Découvrir le réseau** accepte uniquement une plage IPv4 privée
+RFC1918 de 256 adresses au maximum et demande une confirmation d’autorisation avant
+le scan ICMP. Les hôtes répondant au ping sont ajoutés en mode `REAL`; ARP et SNMP
+ne sont pas encore pris en charge.
+
+La page **Équipements → Sondes VPN / Cloud** permet de configurer des cibles vérifiées
+à chaque cycle : une adresse RFC1918 unique pour vérifier la joignabilité à travers un
+tunnel, une résolution DNS, ou un certificat HTTPS sur le port 443. La sonde VPN ne lit
+pas l’état de négociation IPsec/OpenVPN; le contrôle TLS ne vérifie pas l’expiration du
+nom de domaine.
+
+Les rapports calculent la disponibilité à partir des vérifications `REAL` enregistrées
+sur la période et excluent les données de démonstration. Le temps moyen de rétablissement
+est calculé pour les pannes ayant un événement de rétablissement apparié. Les indicateurs
+affichent `N/D` en l’absence de contrôles réels ou de rétablissements mesurables.
+
+## Alertes externes
+
+Les alertes de panne et de rétablissement peuvent être envoyées par SMTP ou par SMS /
+WhatsApp via l’API Twilio. Configurez les variables d’environnement avant de démarrer
+**le serveur Flask et le moteur**; les secrets ne sont pas enregistrés dans SQLite.
+Les cibles peuvent être séparées par des virgules.
+
+```powershell
+$env:NETWATCH_ALERT_EMAIL_TO = "operations@example.com"
+$env:NETWATCH_SMTP_HOST = "smtp.example.com"
+$env:NETWATCH_SMTP_PORT = "587"
+$env:NETWATCH_SMTP_FROM = "netwatch@example.com"
+$env:NETWATCH_SMTP_USERNAME = "netwatch@example.com"
+$env:NETWATCH_SMTP_PASSWORD = "<secret SMTP>"
+
+$env:NETWATCH_ALERT_SMS_TO = "+22370000000"
+$env:NETWATCH_ALERT_WHATSAPP_TO = "+22370000000"
+$env:TWILIO_ACCOUNT_SID = "<identifiant Twilio>"
+$env:TWILIO_AUTH_TOKEN = "<secret Twilio>"
+$env:TWILIO_FROM_NUMBER = "+15005550006"
+$env:TWILIO_WHATSAPP_FROM = "whatsapp:+14155238886"
+```
+
+Les alertes sont mises en file dans la base locale et livrées par `moteur_supervision.py`;
+les échecs sont journalisés et réessayés jusqu’à cinq fois. Exécutez un seul moteur par
+base SQLite. Les numéros et identifiants Twilio doivent être compatibles avec le compte,
+le pays et le mode de destination activé chez le fournisseur.
 
 ## Données locales et sécurité
 

@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sondes hybrides | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link active" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+</aside>
+<main class="main incident-page">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+        <div class="flash-container">
+            {% for categorie, message in messages %}
+            <div class="flash-message {{ categorie }}">{{ message }}</div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    {% endwith %}
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">RÉSEAU HYBRIDE</p>
+            <h1>Sondes VPN et Cloud</h1>
+            <p class="subtitle">Surveillez les cibles configurées par un administrateur.</p>
+        </div>
+    </header>
+    <section class="panel equipment-form-panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Ajouter une sonde</h2>
+                <p>Les contrôles démarrent au prochain cycle du moteur de supervision.</p>
+            </div>
+        </div>
+        <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field-grid">
+                <div class="field">
+                    <label for="nom">Nom de la sonde</label>
+                    <input id="nom" name="nom" maxlength="100" required value="{{ valeurs.nom }}">
+                </div>
+                <div class="field">
+                    <label for="type_sonde">Contrôle</label>
+                    <select id="type_sonde" name="type_sonde">
+                        {% for type_sonde in types_sondes %}
+                        <option value="{{ type_sonde }}" {% if valeurs.type_sonde == type_sonde %}selected{% endif %}>
+                            {{ type_sonde }}
+                        </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="cible">Cible</label>
+                    <input id="cible" name="cible" maxlength="253" required
+                           value="{{ valeurs.cible }}" placeholder="192.168.10.1 ou service.example.com">
+                </div>
+            </div>
+            <p class="notice equipment-form-note">
+                VPN : une seule adresse IPv4 privée est pingée pour vérifier la joignabilité
+                à travers le tunnel. DNS : résolution du nom. TLS : validation du certificat
+                HTTPS sur le port 443, avec alerte 30 jours avant expiration. Ces sondes ne
+                vérifient pas la configuration du tunnel VPN ni la date d’expiration d’un domaine.
+            </p>
+            <div class="equipment-form-actions">
+                <button class="btn-success" type="submit">Ajouter la sonde</button>
+                <a class="btn-secondary" href="{{ url_for('gestion_equipements') }}">Retour</a>
+            </div>
+        </form>
+    </section>
+    <section class="panel">
+        <div class="panel-heading">
+            <div><h2>Sondes configurées</h2><p>{{ services|length }} sonde(s)</p></div>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th>Nom</th><th>Type</th><th>Cible</th><th>État</th><th>Dernier contrôle</th><th>Action</th></tr></thead>
+                <tbody>
+                {% for service in services %}
+                <tr>
+                    <td>{{ service["nom"] }}</td>
+                    <td>{{ service["type_sonde"] }}</td>
+                    <td>{{ service["cible"] }}</td>
+                    <td>{{ service["statut"] }}</td>
+                    <td>{{ service["derniere_verification"] or "Jamais" }}</td>
+                    <td>
+                        <form method="POST" action="{{ url_for('surveillances_supprimer', service_id=service['id']) }}"
+                              onsubmit="return confirm('Supprimer cette sonde ?');">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button class="btn-danger" type="submit">Supprimer</button>
+                        </form>
+                    </td>
+                </tr>
+                {% else %}
+                <tr><td colspan="6">Aucune sonde configurée.</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+</main>
+</body>
+</html>

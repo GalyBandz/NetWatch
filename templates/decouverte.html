@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Découverte réseau | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link active" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+</aside>
+<main class="main incident-page">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+        <div class="flash-container">
+            {% for categorie, message in messages %}
+            <div class="flash-message {{ categorie }}">{{ message }}</div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    {% endwith %}
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">INVENTAIRE RÉSEAU</p>
+            <h1>Découverte du réseau</h1>
+            <p class="subtitle">Sonde ICMP des adresses d’une plage privée explicitement autorisée.</p>
+        </div>
+    </header>
+    <section class="panel equipment-form-panel">
+        <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field">
+                <label for="plage">Plage IPv4 CIDR (maximum 256 adresses)</label>
+                <input id="plage" name="plage" value="{{ plage }}" required
+                       placeholder="Ex. 192.168.10.0/24" autocomplete="off">
+            </div>
+            <div class="field" style="margin-top:16px">
+                <label>
+                    <input type="checkbox" name="plage_autorisee" required>
+                    Je confirme être autorisé à sonder cette plage réseau.
+                </label>
+            </div>
+            <p class="notice equipment-form-note">
+                La découverte est limitée aux réseaux privés RFC1918 et au ping ICMP.
+                Les adresses qui répondent seront ajoutées en mode REAL; aucune requête
+                ARP ou SNMP n’est effectuée.
+            </p>
+            <div class="equipment-form-actions">
+                <button class="btn-success" type="submit">Lancer la découverte</button>
+                <a class="btn-secondary" href="{{ url_for('gestion_equipements') }}">Retour à l’inventaire</a>
+            </div>
+        </form>
+    </section>
+    {% if detectes %}
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Hôtes répondant au ping</h2>
+                <p>{{ detectes|length }} adresse(s) détectée(s)</p>
+            </div>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th>Adresse IP</th><th>Inventaire</th></tr></thead>
+                <tbody>
+                {% for adresse in detectes %}
+                <tr>
+                    <td class="ip">{{ adresse }}</td>
+                    <td>
+                        {% if 'Hôte ' ~ adresse in ajoutes %}Ajouté
+                        {% elif adresse in deja_presents %}Déjà enregistré
+                        {% else %}Détecté{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+    {% elif scan_effectue %}
+    <section class="panel">
+        <p>Aucun hôte n’a répondu au ping sur cette plage.</p>
+    </section>
+    {% endif %}
+</main>
+</body>
+</html>
