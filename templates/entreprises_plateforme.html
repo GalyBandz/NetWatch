@@ -11,6 +11,7 @@
     <div class="brand">Net<span>Watch</span></div>
     <p class="side-label">ADMINISTRATION CENTRALE</p>
     <a class="nav-link active" href="{{ url_for('gestion_entreprises') }}">Entreprises</a>
+    <a class="nav-link" href="{{ url_for('securite_plateforme') }}">Sécurité</a>
     <div class="nav-user">
         <span>{{ session.get('nom_utilisateur', 'Super Admin') }}</span>
         <small>Super Admin NetWatch</small>

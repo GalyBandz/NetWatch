@@ -34,6 +34,7 @@ from contextvars import ContextVar
 
 import os
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
 
 from alertes_externes import destinataires_configures
 from netwatch_services import decouvrir_hotes, valider_plage_privee
@@ -60,6 +61,7 @@ app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY") or secrets.token_h
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("FLASK_COOKIE_SECURE") == "1"
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "supervision.db"
 TENANT_CATALOG_PATH = BASE_DIR / "data" / "netwatch_catalog.db"
@@ -80,6 +82,10 @@ SQL_AND = " AND "
 SQL_STATUT = "statut = ?"
 MESSAGE_EQUIPEMENT_ABSENT = "Équipement introuvable."
 PRIORITES_INCIDENT = ("Critique", "Élevée", "Moyenne", "Faible")
+EXTENSIONS_PIECES_JOINTES = {"csv", "jpeg", "jpg", "log", "pdf", "png", "txt"}
+TENTATIVES_AUTH_MAX = 5
+FENETRE_TENTATIVES_AUTH = timedelta(minutes=15)
+DUREE_BLOCAGE_AUTH = timedelta(minutes=15)
 TYPES_EQUIPEMENTS = ("Routeur", "Switch", "PC", "Serveur", "Autre")
 VLANS_AUTORISES = (
     "Réseau",
@@ -243,6 +249,28 @@ def initialiser_catalogue():
                         actif INTEGER NOT NULL DEFAULT 1,
                         derniere_connexion TEXT,
                         must_change_password INTEGER NOT NULL DEFAULT 0
+                    )
+                """)
+                catalogue.execute("""
+                    CREATE TABLE IF NOT EXISTS tentatives_auth_plateforme (
+                        nom_utilisateur TEXT NOT NULL,
+                        adresse_ip TEXT NOT NULL,
+                        echecs INTEGER NOT NULL DEFAULT 0,
+                        fenetre_debut TEXT NOT NULL,
+                        bloque_jusqua TEXT,
+                        PRIMARY KEY (nom_utilisateur, adresse_ip)
+                    )
+                """)
+                catalogue.execute("""
+                    CREATE TABLE IF NOT EXISTS evenements_securite_plateforme (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        entreprise_slug TEXT NOT NULL DEFAULT '',
+                        nom_utilisateur TEXT NOT NULL DEFAULT '',
+                        adresse_ip TEXT NOT NULL,
+                        type_evenement TEXT NOT NULL,
+                        severite TEXT NOT NULL,
+                        details TEXT NOT NULL,
+                        date_evenement TEXT NOT NULL
                     )
                 """)
                 colonnes_admin = {
@@ -418,6 +446,178 @@ def initialiser_base_entreprise(chemin_db, nom_admin, nom_complet, mot_de_passe)
             SKIP_DB_AUTO_INITIALIZATION.reset(jeton)
 
 
+def _valider_tentative_auth(db, portee, nom_utilisateur, adresse_ip, maintenant):
+    table = (
+        "tentatives_auth"
+        if portee == "entreprise"
+        else "tentatives_auth_plateforme"
+    )
+    tentative = db.execute(
+        f"""
+        SELECT echecs, fenetre_debut, bloque_jusqua
+        FROM {table}
+        WHERE nom_utilisateur = ? AND adresse_ip = ?
+        """,
+        (nom_utilisateur, adresse_ip),
+    ).fetchone()
+    if tentative is None:
+        return False
+
+    try:
+        blocage = (
+            datetime.fromisoformat(tentative["bloque_jusqua"])
+            if tentative["bloque_jusqua"]
+            else None
+        )
+        debut_fenetre = datetime.fromisoformat(tentative["fenetre_debut"])
+    except ValueError:
+        blocage = None
+        debut_fenetre = maintenant - FENETRE_TENTATIVES_AUTH
+
+    if blocage is not None and blocage > maintenant:
+        return True
+    if debut_fenetre + FENETRE_TENTATIVES_AUTH <= maintenant:
+        db.execute(
+            f"""
+            DELETE FROM {table}
+            WHERE nom_utilisateur = ? AND adresse_ip = ?
+            """,
+            (nom_utilisateur, adresse_ip),
+        )
+        db.commit()
+    return False
+
+
+def _enregistrer_evenement_securite(
+    db,
+    portee,
+    nom_utilisateur,
+    adresse_ip,
+    type_evenement,
+    severite,
+    details,
+    tenant_slug="",
+    maintenant=None,
+):
+    maintenant = maintenant or datetime.now()
+    date_evenement = maintenant.strftime("%Y-%m-%d %H:%M:%S")
+    if portee == "entreprise":
+        db.execute(
+            """
+            INSERT INTO evenements_securite (
+                nom_utilisateur, adresse_ip, type_evenement, severite,
+                details, date_evenement
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                nom_utilisateur[:100],
+                adresse_ip[:100],
+                type_evenement[:100],
+                severite[:20],
+                details[:1000],
+                date_evenement,
+            ),
+        )
+    else:
+        db.execute(
+            """
+            INSERT INTO evenements_securite_plateforme (
+                entreprise_slug, nom_utilisateur, adresse_ip,
+                type_evenement, severite, details, date_evenement
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                tenant_slug[:50],
+                nom_utilisateur[:100],
+                adresse_ip[:100],
+                type_evenement[:100],
+                severite[:20],
+                details[:1000],
+                date_evenement,
+            ),
+        )
+
+
+def _enregistrer_echec_auth(
+    db,
+    portee,
+    nom_utilisateur,
+    adresse_ip,
+    maintenant,
+    tenant_slug="",
+):
+    table = (
+        "tentatives_auth"
+        if portee == "entreprise"
+        else "tentatives_auth_plateforme"
+    )
+    tentative = db.execute(
+        f"""
+        SELECT echecs, fenetre_debut
+        FROM {table}
+        WHERE nom_utilisateur = ? AND adresse_ip = ?
+        """,
+        (nom_utilisateur, adresse_ip),
+    ).fetchone()
+    if tentative is None:
+        echecs = 1
+        debut_fenetre = maintenant
+    else:
+        try:
+            debut_fenetre = datetime.fromisoformat(tentative["fenetre_debut"])
+        except ValueError:
+            debut_fenetre = maintenant - FENETRE_TENTATIVES_AUTH
+        if debut_fenetre + FENETRE_TENTATIVES_AUTH <= maintenant:
+            echecs = 1
+            debut_fenetre = maintenant
+        else:
+            echecs = tentative["echecs"] + 1
+
+    bloque_jusqua = (
+        maintenant + DUREE_BLOCAGE_AUTH
+        if echecs >= TENTATIVES_AUTH_MAX
+        else None
+    )
+    with db:
+        db.execute(
+            f"""
+            INSERT INTO {table} (
+                nom_utilisateur, adresse_ip, echecs, fenetre_debut, bloque_jusqua
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (nom_utilisateur, adresse_ip) DO UPDATE SET
+                echecs = excluded.echecs,
+                fenetre_debut = excluded.fenetre_debut,
+                bloque_jusqua = excluded.bloque_jusqua
+            """,
+            (
+                nom_utilisateur,
+                adresse_ip,
+                echecs,
+                debut_fenetre.strftime("%Y-%m-%d %H:%M:%S"),
+                (
+                    bloque_jusqua.strftime("%Y-%m-%d %H:%M:%S")
+                    if bloque_jusqua
+                    else None
+                ),
+            ),
+        )
+        _enregistrer_evenement_securite(
+            db,
+            portee,
+            nom_utilisateur,
+            adresse_ip,
+            "Blocage temporaire" if bloque_jusqua else "Échec de connexion",
+            "Élevée" if bloque_jusqua else "Moyenne",
+            (
+                f"{echecs} échec(s) dans une fenêtre de "
+                f"{int(FENETRE_TENTATIVES_AUTH.total_seconds() // 60)} minutes."
+            ),
+            tenant_slug=tenant_slug,
+            maintenant=maintenant,
+        )
+    return bool(bloque_jusqua)
+
+
 @app.context_processor
 def inject_csrf_token():
     return {"csrf_token": generer_csrf_token}
@@ -516,6 +716,7 @@ def proteger_formulaires():
         "gestion_entreprises",
         "modifier_statut_entreprise",
         "changer_mot_de_passe_plateforme",
+        "securite_plateforme",
     }
     if session.get("platform_user_id"):
         if request.endpoint in endpoints_plateforme:
@@ -550,6 +751,8 @@ def proteger_formulaires():
         "modifier_role_utilisateur",
         "modifier_statut_utilisateur",
         "journal_activites",
+        "centre_securite",
+        "acquitter_evenement_securite",
         "parametres_supervision",
         "creer_sauvegarde",
         "telecharger_sauvegarde",
@@ -570,6 +773,10 @@ def proteger_formulaires():
         "resoudre_incident",
         "assigner_technicien",
         "ajouter_intervention",
+        "ajouter_commentaire_incident",
+        "ajouter_piece_jointe_incident",
+        "creer_maintenance",
+        "modifier_statut_maintenance",
         "lire_notification",
     }
     if request.endpoint in roles_admin and utilisateur["role"] != "Admin":
@@ -662,6 +869,20 @@ def dossier_sauvegardes_actuel():
     if slug != TENANT_DEFAULT_SLUG:
         dossier = dossier / slug
     return dossier
+
+
+def dossier_pieces_jointes_actuel():
+    tenant = getattr(g, "tenant", None) if has_request_context() else None
+    if tenant is None or tenant["slug"] == TENANT_DEFAULT_SLUG:
+        return Path(DB_PATH).parent / "data" / "attachments" / TENANT_DEFAULT_SLUG
+    chemin_base = chemin_db_tenant(tenant)
+    return chemin_base.parent / f"{chemin_base.stem}_attachments"
+
+
+@app.errorhandler(413)
+def requete_trop_volumineuse(_erreur):
+    flash("La pièce jointe dépasse la limite de 8 Mo.", "warning")
+    return redirect(url_for("gestion_incidents"))
 
 
 def initialiser_db(creer_admin=True, charger_donnees_demo=True):
@@ -768,6 +989,62 @@ def initialiser_db(creer_admin=True, charger_donnees_demo=True):
             CREATE INDEX IF NOT EXISTS idx_interventions_incident_date
             ON interventions (incident_id, id DESC)
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS incident_commentaires (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                incident_id INTEGER NOT NULL,
+                auteur TEXT NOT NULL,
+                contenu TEXT NOT NULL,
+                date_creation TEXT NOT NULL,
+                FOREIGN KEY (incident_id)
+                    REFERENCES incidents(id)
+                    ON DELETE CASCADE
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_incident_commentaires_incident
+            ON incident_commentaires (incident_id, id)
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS incident_pieces_jointes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                incident_id INTEGER NOT NULL,
+                nom_fichier TEXT NOT NULL,
+                fichier_stocke TEXT NOT NULL,
+                taille_octets INTEGER NOT NULL,
+                ajoute_par TEXT NOT NULL,
+                date_ajout TEXT NOT NULL,
+                FOREIGN KEY (incident_id)
+                    REFERENCES incidents(id)
+                    ON DELETE CASCADE
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS maintenances (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                titre TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                commence_le TEXT NOT NULL,
+                termine_le TEXT NOT NULL,
+                statut TEXT NOT NULL DEFAULT 'Planifiée'
+                    CHECK (statut IN (
+                        'Planifiée', 'En cours', 'Terminée', 'Annulée'
+                    )),
+                responsable_id INTEGER,
+                cree_par INTEGER,
+                cree_le TEXT NOT NULL,
+                FOREIGN KEY (responsable_id)
+                    REFERENCES utilisateurs(id)
+                    ON DELETE SET NULL,
+                FOREIGN KEY (cree_par)
+                    REFERENCES utilisateurs(id)
+                    ON DELETE SET NULL
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_maintenances_plage
+            ON maintenances (statut, commence_le, termine_le)
+        """)
 
         db.execute("""
             CREATE TABLE IF NOT EXISTS historique_supervision (
@@ -831,6 +1108,34 @@ def initialiser_db(creer_admin=True, charger_donnees_demo=True):
                 date_evenement TEXT NOT NULL
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS tentatives_auth (
+                nom_utilisateur TEXT NOT NULL,
+                adresse_ip TEXT NOT NULL,
+                echecs INTEGER NOT NULL DEFAULT 0,
+                fenetre_debut TEXT NOT NULL,
+                bloque_jusqua TEXT,
+                PRIMARY KEY (nom_utilisateur, adresse_ip)
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS evenements_securite (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nom_utilisateur TEXT NOT NULL DEFAULT '',
+                adresse_ip TEXT NOT NULL,
+                type_evenement TEXT NOT NULL,
+                severite TEXT NOT NULL,
+                details TEXT NOT NULL,
+                date_evenement TEXT NOT NULL,
+                acquitte INTEGER NOT NULL DEFAULT 0,
+                acquitte_par TEXT,
+                acquitte_le TEXT
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_evenements_securite_date
+            ON evenements_securite (acquitte, date_evenement DESC)
+        """)
 
         db.execute("""
             CREATE TABLE IF NOT EXISTS utilisateurs (
@@ -853,6 +1158,10 @@ def initialiser_db(creer_admin=True, charger_donnees_demo=True):
             db.execute(
                 "ALTER TABLE utilisateurs ADD COLUMN must_change_password "
                 "INTEGER NOT NULL DEFAULT 1"
+            )
+        if "derniere_adresse_ip" not in colonnes_utilisateurs:
+            db.execute(
+                "ALTER TABLE utilisateurs ADD COLUMN derniere_adresse_ip TEXT"
             )
 
         nombre_utilisateurs = db.execute(
@@ -1765,25 +2074,122 @@ def login():
         slug_entreprise = request.form.get(
             "slug_entreprise",
             TENANT_DEFAULT_SLUG,
-        ).strip().lower()
-        nom_utilisateur = request.form.get("nom_utilisateur", "").strip()
+        ).strip().lower()[:50]
+        nom_utilisateur = request.form.get("nom_utilisateur", "").strip()[:50]
         mot_de_passe = request.form.get("mot_de_passe", "")
+        adresse_ip = request.remote_addr or "unknown"
+        maintenant = datetime.now()
 
         tenant = rechercher_tenant(slug=slug_entreprise)
         utilisateur = None
+        authentifie = False
+        bloque = False
         if tenant is not None and tenant["actif"]:
             g.tenant = tenant
             g.tenant_db_path = chemin_db_tenant(tenant)
             with closing(connecter_db()) as db:
-                utilisateur = db.execute(
-                    """
-                    SELECT * FROM utilisateurs
-                    WHERE nom_utilisateur = ? AND actif = 1
-                    """,
-                    (nom_utilisateur,),
-                ).fetchone()
+                bloque = _valider_tentative_auth(
+                    db,
+                    "entreprise",
+                    nom_utilisateur.casefold(),
+                    adresse_ip,
+                    maintenant,
+                )
+                if not bloque:
+                    utilisateur = db.execute(
+                        """
+                        SELECT * FROM utilisateurs
+                        WHERE nom_utilisateur = ? AND actif = 1
+                        """,
+                        (nom_utilisateur,),
+                    ).fetchone()
 
-        if utilisateur and check_password_hash(utilisateur["mot_de_passe_hash"], mot_de_passe):
+                if (
+                    not bloque
+                    and utilisateur
+                    and check_password_hash(
+                        utilisateur["mot_de_passe_hash"],
+                        mot_de_passe,
+                    )
+                ):
+                    ancienne_adresse = utilisateur["derniere_adresse_ip"]
+                    changement_adresse = bool(
+                        ancienne_adresse and ancienne_adresse != adresse_ip
+                    )
+                    with db:
+                        db.execute(
+                            """
+                            DELETE FROM tentatives_auth
+                            WHERE nom_utilisateur = ? AND adresse_ip = ?
+                            """,
+                            (nom_utilisateur.casefold(), adresse_ip),
+                        )
+                        db.execute(
+                            """
+                            UPDATE utilisateurs
+                            SET derniere_connexion = ?, derniere_adresse_ip = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                maintenant.strftime("%Y-%m-%d %H:%M:%S"),
+                                adresse_ip,
+                                utilisateur["id"],
+                            ),
+                        )
+                        if changement_adresse:
+                            _enregistrer_evenement_securite(
+                                db,
+                                "entreprise",
+                                nom_utilisateur,
+                                adresse_ip,
+                                "Nouvelle adresse de connexion",
+                                "Élevée",
+                                (
+                                    f"Adresse précédente : {ancienne_adresse}; "
+                                    f"nouvelle adresse : {adresse_ip}."
+                                ),
+                                maintenant=maintenant,
+                            )
+                            programmer_alertes_externes(
+                                db,
+                                "Nouvelle adresse de connexion",
+                                (
+                                    f"L’utilisateur {nom_utilisateur} s’est connecté "
+                                    f"depuis une nouvelle adresse : {adresse_ip}."
+                                ),
+                            )
+                    authentifie = True
+                else:
+                    if not bloque:
+                        _enregistrer_echec_auth(
+                            db,
+                            "entreprise",
+                            nom_utilisateur.casefold(),
+                            adresse_ip,
+                            maintenant,
+                        )
+
+        else:
+            cle_tentative = f"{slug_entreprise}:{nom_utilisateur}".casefold()[:100]
+            with closing(connecter_catalogue()) as catalogue:
+                bloque = _valider_tentative_auth(
+                    catalogue,
+                    "plateforme",
+                    cle_tentative,
+                    adresse_ip,
+                    maintenant,
+                )
+                if not bloque:
+                    _enregistrer_echec_auth(
+                        catalogue,
+                        "plateforme",
+                        cle_tentative,
+                        adresse_ip,
+                        maintenant,
+                        tenant_slug=slug_entreprise,
+                    )
+
+        if authentifie and utilisateur:
             session.clear()
             session["tenant_id"] = tenant["id"]
             session["tenant_slug"] = tenant["slug"]
@@ -1791,15 +2197,6 @@ def login():
             session["role"] = utilisateur["role"]
             session["nom_utilisateur"] = utilisateur["nom_utilisateur"]
             session["nom_complet"] = utilisateur["nom_complet"]
-            with closing(connecter_db()) as db:
-                with db:
-                    db.execute(
-                        "UPDATE utilisateurs SET derniere_connexion = ? WHERE id = ?",
-                        (
-                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            utilisateur["id"],
-                        ),
-                    )
             enregistrer_activite(
                 "authentification",
                 "Connexion réussie",
@@ -1826,18 +2223,29 @@ def connexion_plateforme():
         return redirect(url_for("gestion_entreprises"))
 
     if request.method == "POST":
-        nom_utilisateur = request.form.get("nom_utilisateur", "").strip()
+        nom_utilisateur = request.form.get("nom_utilisateur", "").strip()[:50]
         mot_de_passe = request.form.get("mot_de_passe", "")
+        adresse_ip = request.remote_addr or "unknown"
+        maintenant = datetime.now()
         with closing(connecter_catalogue()) as catalogue:
-            administrateur = catalogue.execute(
-                """
-                SELECT * FROM administrateurs_plateforme
-                WHERE nom_utilisateur = ? AND actif = 1
-                """,
-                (nom_utilisateur,),
-            ).fetchone()
+            bloque = _valider_tentative_auth(
+                catalogue,
+                "plateforme",
+                nom_utilisateur.casefold(),
+                adresse_ip,
+                maintenant,
+            )
+            administrateur = None
+            if not bloque:
+                administrateur = catalogue.execute(
+                    """
+                    SELECT * FROM administrateurs_plateforme
+                    WHERE nom_utilisateur = ? AND actif = 1
+                    """,
+                    (nom_utilisateur,),
+                ).fetchone()
 
-        if administrateur and check_password_hash(
+        if not bloque and administrateur and check_password_hash(
             administrateur["mot_de_passe_hash"],
             mot_de_passe,
         ):
@@ -1848,12 +2256,19 @@ def connexion_plateforme():
                 with catalogue:
                     catalogue.execute(
                         """
+                        DELETE FROM tentatives_auth_plateforme
+                        WHERE nom_utilisateur = ? AND adresse_ip = ?
+                        """,
+                        (nom_utilisateur.casefold(), adresse_ip),
+                    )
+                    catalogue.execute(
+                        """
                         UPDATE administrateurs_plateforme
                         SET derniere_connexion = ?
                         WHERE id = ?
                         """,
                         (
-                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            maintenant.strftime("%Y-%m-%d %H:%M:%S"),
                             administrateur["id"],
                         ),
                     )
@@ -1861,6 +2276,15 @@ def connexion_plateforme():
                 return redirect(url_for("changer_mot_de_passe_plateforme"))
             return redirect(url_for("gestion_entreprises"))
 
+        if not bloque:
+            with closing(connecter_catalogue()) as catalogue:
+                _enregistrer_echec_auth(
+                    catalogue,
+                    "plateforme",
+                    nom_utilisateur.casefold(),
+                    adresse_ip,
+                    maintenant,
+                )
         flash("Identifiant ou mot de passe incorrect.", "danger")
 
     return render_template("connexion_plateforme.html")
@@ -2021,6 +2445,72 @@ def modifier_statut_entreprise(tenant_id):
             "success",
         )
     return redirect(url_for("gestion_entreprises"))
+
+
+@app.route("/plateforme/securite")
+def securite_plateforme():
+    with closing(connecter_catalogue()) as catalogue:
+        evenements = catalogue.execute(
+            """
+            SELECT * FROM evenements_securite_plateforme
+            ORDER BY id DESC LIMIT 200
+            """
+        ).fetchall()
+    return render_template(
+        "securite_plateforme.html",
+        evenements=evenements,
+    )
+
+
+@app.route("/securite")
+def centre_securite():
+    with closing(connecter_db()) as db:
+        evenements = db.execute(
+            """
+            SELECT * FROM evenements_securite
+            ORDER BY acquitte ASC, id DESC LIMIT 200
+            """
+        ).fetchall()
+        non_acquittes = db.execute(
+            "SELECT COUNT(*) FROM evenements_securite WHERE acquitte = 0"
+        ).fetchone()[0]
+    return render_template(
+        "securite.html",
+        evenements=evenements,
+        non_acquittes=non_acquittes,
+    )
+
+
+@app.route(
+        "/securite/evenements/<int:evenement_id>/acquitter",
+        methods=["POST"],
+)
+def acquitter_evenement_securite(evenement_id):
+    with closing(connecter_db()) as db:
+        with db:
+            resultat = db.execute(
+                """
+                UPDATE evenements_securite
+                SET acquitte = 1, acquitte_par = ?, acquitte_le = ?
+                WHERE id = ? AND acquitte = 0
+                """,
+                (
+                    session.get("nom_complet", session.get("nom_utilisateur", "")),
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    evenement_id,
+                ),
+            )
+    if resultat.rowcount:
+        enregistrer_activite(
+            "sécurité",
+            "Événement de sécurité acquitté",
+            f"Événement #{evenement_id}",
+            source="interface",
+        )
+        flash("Événement de sécurité acquitté.", "success")
+    else:
+        flash("Événement introuvable ou déjà acquitté.", "info")
+    return redirect(url_for("centre_securite"))
 
 
 @app.route("/logout", methods=["POST"])
@@ -2320,6 +2810,22 @@ def detail_intervention(incident_id):
                 WHERE incident_id = ?
                 ORDER BY id DESC
             """, (incident_id,)).fetchall()
+            commentaires = db.execute(
+                """
+                SELECT * FROM incident_commentaires
+                WHERE incident_id = ?
+                ORDER BY id DESC
+                """,
+                (incident_id,),
+            ).fetchall()
+            pieces_jointes = db.execute(
+                """
+                SELECT * FROM incident_pieces_jointes
+                WHERE incident_id = ?
+                ORDER BY id DESC
+                """,
+                (incident_id,),
+            ).fetchall()
 
     if incident is None:
         flash("Incident introuvable.", "warning")
@@ -2329,8 +2835,319 @@ def detail_intervention(incident_id):
         "detail_intervention.html",
         incident=incident,
         interventions=interventions,
+        commentaires=commentaires,
+        pieces_jointes=pieces_jointes,
         priorites=PRIORITES_INCIDENT,
     )
+
+
+@app.route("/incidents/<int:incident_id>/commentaires", methods=["POST"])
+def ajouter_commentaire_incident(incident_id):
+    contenu = request.form.get("contenu", "").strip()
+    if not contenu or len(contenu) > 5000:
+        flash("Le commentaire doit contenir de 1 à 5 000 caractères.", "warning")
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+    with closing(connecter_db()) as db:
+        incident = db.execute(
+            "SELECT equipement FROM incidents WHERE id = ?",
+            (incident_id,),
+        ).fetchone()
+        if incident is None:
+            flash("Incident introuvable.", "warning")
+            return redirect(url_for("gestion_incidents"))
+        with db:
+            db.execute(
+                """
+                INSERT INTO incident_commentaires (
+                    incident_id, auteur, contenu, date_creation
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    incident_id,
+                    session.get("nom_complet", session.get("nom_utilisateur", "")),
+                    contenu,
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+
+    enregistrer_activite(
+        "incident",
+        "Commentaire ajouté à un incident",
+        f"Incident #{incident_id} · {incident['equipement']}",
+        source="interface",
+    )
+    flash("Commentaire ajouté à l’incident.", "success")
+    return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+
+@app.route("/incidents/<int:incident_id>/pieces-jointes", methods=["POST"])
+def ajouter_piece_jointe_incident(incident_id):
+    fichier = request.files.get("fichier")
+    if fichier is None or not fichier.filename:
+        flash("Sélectionnez un fichier à joindre.", "warning")
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+    nom_fichier = secure_filename(fichier.filename)
+    extension = Path(nom_fichier).suffix.lower().lstrip(".")
+    if not nom_fichier or extension not in EXTENSIONS_PIECES_JOINTES:
+        flash(
+            "Format refusé. Formats permis : PDF, JPG, PNG, TXT, LOG et CSV.",
+            "warning",
+        )
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+    with closing(connecter_db()) as db:
+        incident = db.execute(
+            "SELECT equipement FROM incidents WHERE id = ?",
+            (incident_id,),
+        ).fetchone()
+    if incident is None:
+        flash("Incident introuvable.", "warning")
+        return redirect(url_for("gestion_incidents"))
+
+    dossier = dossier_pieces_jointes_actuel()
+    dossier.mkdir(parents=True, exist_ok=True)
+    nom_stocke = f"{uuid.uuid4().hex}.{extension}"
+    chemin_stocke = dossier / nom_stocke
+    try:
+        fichier.save(chemin_stocke)
+        taille = chemin_stocke.stat().st_size
+        if taille == 0:
+            chemin_stocke.unlink()
+            flash("Le fichier est vide.", "warning")
+            return redirect(url_for("detail_intervention", incident_id=incident_id))
+        with closing(connecter_db()) as db:
+            with db:
+                db.execute(
+                    """
+                    INSERT INTO incident_pieces_jointes (
+                        incident_id, nom_fichier, fichier_stocke, taille_octets,
+                        ajoute_par, date_ajout
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        incident_id,
+                        nom_fichier,
+                        nom_stocke,
+                        taille,
+                        session.get("nom_complet", session.get("nom_utilisateur", "")),
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    ),
+                )
+    except (OSError, sqlite3.Error):
+        if chemin_stocke.exists():
+            chemin_stocke.unlink()
+        LOGGER.exception("Échec du stockage d’une pièce jointe d’incident")
+        flash("L’enregistrement de la pièce jointe a échoué.", "danger")
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+    enregistrer_activite(
+        "incident",
+        "Pièce jointe ajoutée à un incident",
+        f"Incident #{incident_id} · {incident['equipement']} · {nom_fichier}",
+        source="interface",
+    )
+    flash("Pièce jointe ajoutée à l’incident.", "success")
+    return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+
+@app.route(
+    "/incidents/<int:incident_id>/pieces-jointes/<int:piece_jointe_id>"
+)
+def telecharger_piece_jointe_incident(incident_id, piece_jointe_id):
+    with closing(connecter_db()) as db:
+        piece_jointe = db.execute(
+            """
+            SELECT nom_fichier, fichier_stocke
+            FROM incident_pieces_jointes
+            WHERE id = ? AND incident_id = ?
+            """,
+            (piece_jointe_id, incident_id),
+        ).fetchone()
+
+    if piece_jointe is None:
+        flash("Pièce jointe introuvable.", "warning")
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+    nom_stocke = piece_jointe["fichier_stocke"]
+    if not re.fullmatch(
+        r"[a-f0-9]{32}\.(csv|jpeg|jpg|log|pdf|png|txt)",
+        nom_stocke,
+    ):
+        LOGGER.error("Nom de pièce jointe invalide pour l’incident %s", incident_id)
+        return "Pièce jointe invalide.", 400
+    dossier = dossier_pieces_jointes_actuel().resolve()
+    fichier = (dossier / nom_stocke).resolve()
+    if not fichier.is_relative_to(dossier) or not fichier.is_file():
+        flash("Le fichier de la pièce jointe est indisponible.", "warning")
+        return redirect(url_for("detail_intervention", incident_id=incident_id))
+
+    return send_file(
+        fichier,
+        mimetype="application/octet-stream",
+        as_attachment=True,
+        download_name=piece_jointe["nom_fichier"],
+    )
+
+
+@app.route("/maintenances")
+def gestion_maintenances():
+    with closing(connecter_db()) as db:
+        maintenances = db.execute(
+            """
+            SELECT m.*, r.nom_complet AS responsable,
+                   c.nom_complet AS createur
+            FROM maintenances m
+            LEFT JOIN utilisateurs r ON r.id = m.responsable_id
+            LEFT JOIN utilisateurs c ON c.id = m.cree_par
+            ORDER BY
+                CASE m.statut
+                    WHEN 'Planifiée' THEN 0
+                    WHEN 'En cours' THEN 1
+                    ELSE 2
+                END,
+                m.commence_le
+            """
+        ).fetchall()
+        techniciens = db.execute(
+            """
+            SELECT id, nom_complet FROM utilisateurs
+            WHERE actif = 1 AND role IN ('Admin', 'Technicien')
+            ORDER BY nom_complet
+            """
+        ).fetchall()
+    return render_template(
+        "maintenances.html",
+        maintenances=maintenances,
+        techniciens=techniciens,
+    )
+
+
+@app.route("/maintenances/creer", methods=["POST"])
+def creer_maintenance():
+    titre = request.form.get("titre", "").strip()
+    description = request.form.get("description", "").strip()
+    debut_brut = request.form.get("commence_le", "").strip()
+    fin_brute = request.form.get("termine_le", "").strip()
+    responsable_brut = request.form.get("responsable_id", "").strip()
+
+    try:
+        debut = datetime.fromisoformat(debut_brut)
+        fin = datetime.fromisoformat(fin_brute)
+        if debut.tzinfo is not None or fin.tzinfo is not None:
+            raise ValueError
+    except ValueError:
+        flash("Saisissez des dates locales valides pour la maintenance.", "warning")
+        return redirect(url_for("gestion_maintenances"))
+
+    if not titre or len(titre) > 100:
+        flash("Le titre est obligatoire et limité à 100 caractères.", "warning")
+        return redirect(url_for("gestion_maintenances"))
+    if len(description) > 3000:
+        flash("La description est limitée à 3 000 caractères.", "warning")
+        return redirect(url_for("gestion_maintenances"))
+    if fin <= debut:
+        flash("La fin de maintenance doit être postérieure au début.", "warning")
+        return redirect(url_for("gestion_maintenances"))
+
+    responsable_id = None
+    if responsable_brut:
+        try:
+            responsable_id = int(responsable_brut)
+        except ValueError:
+            flash("Technicien responsable invalide.", "warning")
+            return redirect(url_for("gestion_maintenances"))
+
+    debut_sql = debut.strftime("%Y-%m-%d %H:%M:%S")
+    fin_sql = fin.strftime("%Y-%m-%d %H:%M:%S")
+    with closing(connecter_db()) as db:
+        if responsable_id is not None:
+            technicien = db.execute(
+                """
+                SELECT id FROM utilisateurs
+                WHERE id = ? AND actif = 1
+                  AND role IN ('Admin', 'Technicien')
+                """,
+                (responsable_id,),
+            ).fetchone()
+            if technicien is None:
+                flash("Le responsable doit être un Admin ou un Technicien actif.", "warning")
+                return redirect(url_for("gestion_maintenances"))
+            conflit = db.execute(
+                """
+                SELECT 1 FROM maintenances
+                WHERE responsable_id = ?
+                  AND statut IN ('Planifiée', 'En cours')
+                  AND commence_le < ? AND termine_le > ?
+                LIMIT 1
+                """,
+                (responsable_id, fin_sql, debut_sql),
+            ).fetchone()
+            if conflit is not None:
+                flash("Ce technicien a déjà une maintenance sur cette plage horaire.", "warning")
+                return redirect(url_for("gestion_maintenances"))
+        with db:
+            db.execute(
+                """
+                INSERT INTO maintenances (
+                    titre, description, commence_le, termine_le,
+                    responsable_id, cree_par, cree_le
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    titre,
+                    description,
+                    debut_sql,
+                    fin_sql,
+                    responsable_id,
+                    session["user_id"],
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+
+    enregistrer_activite(
+        "maintenance",
+        "Maintenance planifiée",
+        f"{titre} · {debut_sql} → {fin_sql}",
+        source="interface",
+    )
+    flash("Maintenance planifiée.", "success")
+    return redirect(url_for("gestion_maintenances"))
+
+
+@app.route("/maintenances/<int:maintenance_id>/statut", methods=["POST"])
+def modifier_statut_maintenance(maintenance_id):
+    statut = request.form.get("statut", "").strip()
+    transitions = {
+        "Planifiée": {"En cours", "Terminée", "Annulée"},
+        "En cours": {"Terminée", "Annulée"},
+    }
+    with closing(connecter_db()) as db:
+        maintenance = db.execute(
+            "SELECT titre, statut FROM maintenances WHERE id = ?",
+            (maintenance_id,),
+        ).fetchone()
+        if maintenance is None:
+            flash("Maintenance introuvable.", "warning")
+            return redirect(url_for("gestion_maintenances"))
+        if statut not in transitions.get(maintenance["statut"], set()):
+            flash("Transition de statut de maintenance invalide.", "warning")
+            return redirect(url_for("gestion_maintenances"))
+        with db:
+            db.execute(
+                "UPDATE maintenances SET statut = ? WHERE id = ?",
+                (statut, maintenance_id),
+            )
+
+    enregistrer_activite(
+        "maintenance",
+        "Statut de maintenance modifié",
+        f"{maintenance['titre']} · {statut}",
+        source="interface",
+    )
+    flash("Statut de maintenance mis à jour.", "success")
+    return redirect(url_for("gestion_maintenances"))
 
 
 @app.route(

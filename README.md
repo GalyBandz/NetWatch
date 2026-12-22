@@ -8,8 +8,11 @@ NetWatch est une application locale de supervision réseau construite avec Flask
 
 - Tableau de bord avec indicateurs, graphiques et alertes
 - Gestion des équipements, incidents, interventions et notifications
+- Commentaires et pièces jointes (PDF, JPG, PNG, TXT, LOG, CSV; 8 Mo maximum) sur les incidents
+- Planification des maintenances avec attribution, détection des conflits d’horaires et suivi du statut
 - Rôles `Admin`, `Technicien`, `Consultation` et `Direction` (lecture seule)
 - Espaces entreprise à bases SQLite séparées, créés et suspendus par un Super Admin
+- Verrouillage temporaire après cinq échecs de connexion en 15 minutes et journal de sécurité isolé par entreprise
 - Protection CSRF des opérations de formulaire
 - Rapports PDF et CSV
 - Découverte ICMP des réseaux privés RFC1918 autorisés (maximum 256 adresses)
@@ -36,6 +39,13 @@ mot de passe fort est généré et affiché une seule fois; le Super Admin doit 
 à sa première connexion. La connexion centrale est sur
 <http://127.0.0.1:5000/plateforme/connexion>. Les clients utilisent `/login` avec leur
 code entreprise, leur identifiant et leur mot de passe.
+
+Le compte Admin d’une entreprise peut consulter le centre de sécurité sur `/securite`,
+acquitter les événements et consulter les alertes de nouvelle adresse de connexion.
+Le Super Admin dispose du journal central à `/plateforme/securite`; celui-ci conserve
+notamment les tentatives visant des codes entreprise inexistants. Les tentatives sont
+limitées par identifiant et adresse IP : cinq échecs sur une période de 15 minutes
+entraînent un blocage de 15 minutes.
 
 Cette étape ajoute l’isolation SQLite et l’administration des espaces; elle ne rend
 pas encore NetWatch prêt pour une exploitation SaaS publique. La base catalogue,

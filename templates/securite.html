@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sécurité | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">🔧 Interventions</a>
+    <a class="nav-link" href="{{ url_for('gestion_maintenances') }}">🗓 Maintenances</a>
+    <a class="nav-link active" href="{{ url_for('centre_securite') }}">🔐 Sécurité</a>
+    {% if session.get('role') == 'Admin' %}
+    <a class="nav-link" href="{{ url_for('gestion_utilisateurs') }}">👤 Utilisateurs</a>
+    {% endif %}
+    <div class="nav-user">
+        <span>{{ session.get('nom_complet') or session.get('nom_utilisateur') }}</span>
+        <small>{{ session.get('role') }}</small>
+    </div>
+    <form method="POST" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="nav-link nav-logout" type="submit">↩ Déconnexion</button>
+    </form>
+    <div class="side-bottom">
+        {{ entreprise_courante["nom"] if entreprise_courante else "NetWatch" }}
+    </div>
+</aside>
+<main class="main">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <div class="flash-container">
+                {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    {% endwith %}
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">SURVEILLANCE OPÉRATIONNELLE</p>
+            <h1>Centre de sécurité</h1>
+            <p class="subtitle">Échecs de connexion, blocages et connexions inhabituelles.</p>
+        </div>
+        <div class="mode-badge">{{ non_acquittes }} événement(s) à traiter</div>
+    </header>
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Événements récents</h2>
+                <p>Les événements sont limités à cet espace entreprise.</p>
+            </div>
+        </div>
+        {% if evenements %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th><th>Sévérité</th><th>Événement</th>
+                        <th>Compte</th><th>Adresse IP</th><th>Détails</th><th>État</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for evenement in evenements %}
+                    <tr>
+                        <td>{{ evenement['date_evenement'] }}</td>
+                        <td>{{ evenement['severite'] }}</td>
+                        <td>{{ evenement['type_evenement'] }}</td>
+                        <td>{{ evenement['nom_utilisateur'] or "—" }}</td>
+                        <td>{{ evenement['adresse_ip'] }}</td>
+                        <td>{{ evenement['details'] }}</td>
+                        <td>
+                            {% if not evenement['acquitte'] %}
+                            <form method="POST"
+                                  action="{{ url_for('acquitter_evenement_securite',
+                                                     evenement_id=evenement['id']) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn-success" type="submit">Acquitter</button>
+                            </form>
+                            {% else %}
+                            Acquitté par {{ evenement['acquitte_par'] }}
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty"><p>Aucun événement de sécurité enregistré.</p></div>
+        {% endif %}
+    </section>
+</main>
+</body>
+</html>

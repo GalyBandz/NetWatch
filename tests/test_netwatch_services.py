@@ -1,9 +1,10 @@
 import gc
+import io
 import os
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -310,6 +311,58 @@ class MultiTenantTests(unittest.TestCase):
                 plateforme.get("/plateforme/connexion")
                 with plateforme.session_transaction() as session:
                     csrf = session["csrf_token"]
+                for _ in range(app_module.TENTATIVES_AUTH_MAX):
+                    response = plateforme.post(
+                        "/plateforme/connexion",
+                        data={
+                            "csrf_token": csrf,
+                            "nom_utilisateur": "compte-inexistant",
+                            "mot_de_passe": "mauvais",
+                        },
+                    )
+                    self.assertEqual(response.status_code, 200)
+                response = plateforme.post(
+                    "/plateforme/connexion",
+                    data={
+                        "csrf_token": csrf,
+                        "nom_utilisateur": "compte-inexistant",
+                        "mot_de_passe": "mauvais",
+                    },
+                )
+                self.assertEqual(response.status_code, 200)
+                with closing(app_module.connecter_catalogue()) as catalogue:
+                    tentative = catalogue.execute(
+                        """
+                        SELECT echecs, bloque_jusqua
+                        FROM tentatives_auth_plateforme
+                        WHERE nom_utilisateur = ?
+                        """,
+                        ("compte-inexistant",),
+                    ).fetchone()
+                    evenements = catalogue.execute(
+                        """
+                        SELECT COUNT(*) FROM evenements_securite_plateforme
+                        WHERE nom_utilisateur = ?
+                        """,
+                        ("compte-inexistant",),
+                    ).fetchone()[0]
+                self.assertEqual(tentative["echecs"], app_module.TENTATIVES_AUTH_MAX)
+                self.assertTrue(tentative["bloque_jusqua"])
+                self.assertEqual(evenements, app_module.TENTATIVES_AUTH_MAX)
+                with closing(app_module.connecter_catalogue()) as catalogue:
+                    self.assertFalse(
+                        app_module._valider_tentative_auth(
+                            catalogue,
+                            "plateforme",
+                            "compte-inexistant",
+                            "127.0.0.1",
+                            datetime.now() + timedelta(minutes=16),
+                        )
+                    )
+
+                plateforme.get("/plateforme/connexion")
+                with plateforme.session_transaction() as session:
+                    csrf = session["csrf_token"]
                 response = plateforme.post(
                     "/plateforme/connexion",
                     data={
@@ -319,6 +372,10 @@ class MultiTenantTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(response.status_code, 302)
+                self.assertEqual(
+                    plateforme.get("/plateforme/securite").status_code,
+                    200,
+                )
 
                 self.assertEqual(
                     plateforme.get("/plateforme/entreprises").status_code,
@@ -366,6 +423,42 @@ class MultiTenantTests(unittest.TestCase):
                 client.get("/login")
                 with client.session_transaction() as session:
                     csrf = session["csrf_token"]
+                for _ in range(app_module.TENTATIVES_AUTH_MAX):
+                    response = client.post(
+                        "/login",
+                        data={
+                            "csrf_token": csrf,
+                            "slug_entreprise": "client-test",
+                            "nom_utilisateur": "compte-inexistant",
+                            "mot_de_passe": "mauvais",
+                        },
+                    )
+                    self.assertEqual(response.status_code, 200)
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        tentatives = db.execute(
+                            """
+                            SELECT echecs, bloque_jusqua FROM tentatives_auth
+                            WHERE nom_utilisateur = ?
+                            """,
+                            ("compte-inexistant",),
+                        ).fetchone()
+                        nombre_evenements = db.execute(
+                            """
+                            SELECT COUNT(*) FROM evenements_securite
+                            WHERE nom_utilisateur = ?
+                            """,
+                            ("compte-inexistant",),
+                        ).fetchone()[0]
+                self.assertEqual(
+                    tentatives["echecs"],
+                    app_module.TENTATIVES_AUTH_MAX,
+                )
+                self.assertTrue(tentatives["bloque_jusqua"])
+                self.assertEqual(
+                    nombre_evenements,
+                    app_module.TENTATIVES_AUTH_MAX,
+                )
                 response = client.post(
                     "/login",
                     data={
@@ -406,6 +499,195 @@ class MultiTenantTests(unittest.TestCase):
                     "Équipement historique",
                     page.get_data(as_text=True),
                 )
+                self.assertEqual(client.get("/securite").status_code, 200)
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        evenement = db.execute(
+                            """
+                            SELECT id FROM evenements_securite
+                            WHERE type_evenement = 'Blocage temporaire'
+                            ORDER BY id LIMIT 1
+                            """
+                        ).fetchone()
+                        ip_initiale = db.execute(
+                            """
+                            SELECT derniere_adresse_ip FROM utilisateurs
+                            WHERE nom_utilisateur = 'legacyadmin'
+                            """
+                        ).fetchone()["derniere_adresse_ip"]
+                self.assertIsNotNone(evenement)
+                self.assertEqual(ip_initiale, "127.0.0.1")
+                with client.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                response = client.post(
+                    f"/securite/evenements/{evenement['id']}/acquitter",
+                    data={"csrf_token": csrf},
+                )
+                self.assertEqual(response.status_code, 302)
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        acquitte = db.execute(
+                            "SELECT acquitte FROM evenements_securite WHERE id = ?",
+                            (evenement["id"],),
+                        ).fetchone()["acquitte"]
+                self.assertEqual(acquitte, 1)
+
+                with client.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                client.post("/logout", data={"csrf_token": csrf})
+                client.get("/login")
+                with client.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                response = client.post(
+                    "/login",
+                    data={
+                        "csrf_token": csrf,
+                        "slug_entreprise": "client-test",
+                        "nom_utilisateur": "legacyadmin",
+                        "mot_de_passe": "TenantUpdated123!Secure",
+                    },
+                    environ_overrides={"REMOTE_ADDR": "192.0.2.55"},
+                )
+                self.assertEqual(response.status_code, 302)
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        nouvel_evenement = db.execute(
+                            """
+                            SELECT adresse_ip FROM evenements_securite
+                            WHERE type_evenement = 'Nouvelle adresse de connexion'
+                            ORDER BY id DESC LIMIT 1
+                            """
+                        ).fetchone()
+                self.assertEqual(nouvel_evenement["adresse_ip"], "192.0.2.55")
+
+                incident_id = None
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        with db:
+                            curseur = db.execute(
+                                """
+                                INSERT INTO incidents (
+                                    equipement, message, niveau, date_creation,
+                                    statut, priorite
+                                ) VALUES (
+                                    'Serveur client', 'Lien instable', 'Critique',
+                                    '2026-12-22 08:00:00', 'Ouvert', 'Élevée'
+                                )
+                                """
+                            )
+                            incident_id = curseur.lastrowid
+
+                page = client.get(f"/interventions/{incident_id}")
+                self.assertEqual(page.status_code, 200)
+                self.assertIn("Commentaires de suivi", page.get_data(as_text=True))
+                with client.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                response = client.post(
+                    f"/incidents/{incident_id}/commentaires",
+                    data={"csrf_token": csrf, "contenu": "Vérification en cours."},
+                )
+                self.assertEqual(response.status_code, 302)
+
+                response = client.post(
+                    f"/incidents/{incident_id}/pieces-jointes",
+                    data={
+                        "csrf_token": csrf,
+                        "fichier": (io.BytesIO(b"contenu refuse"), "script.exe"),
+                    },
+                    content_type="multipart/form-data",
+                )
+                self.assertEqual(response.status_code, 302)
+                response = client.post(
+                    f"/incidents/{incident_id}/pieces-jointes",
+                    data={
+                        "csrf_token": csrf,
+                        "fichier": (
+                            io.BytesIO(b"x" * (8 * 1024 * 1024 + 1)),
+                            "trop-volumineux.txt",
+                        ),
+                    },
+                    content_type="multipart/form-data",
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertTrue(response.headers["Location"].endswith("/incidents"))
+                response = client.post(
+                    f"/incidents/{incident_id}/pieces-jointes",
+                    data={
+                        "csrf_token": csrf,
+                        "fichier": (io.BytesIO(b"rapport de test"), "rapport.txt"),
+                    },
+                    content_type="multipart/form-data",
+                )
+                self.assertEqual(response.status_code, 302)
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        piece = db.execute(
+                            """
+                            SELECT id FROM incident_pieces_jointes
+                            WHERE incident_id = ?
+                            """,
+                            (incident_id,),
+                        ).fetchone()
+                        responsable = db.execute(
+                            "SELECT id FROM utilisateurs WHERE nom_utilisateur = ?",
+                            ("legacyadmin",),
+                        ).fetchone()["id"]
+                telechargement = client.get(
+                    f"/incidents/{incident_id}/pieces-jointes/{piece['id']}"
+                )
+                self.assertEqual(telechargement.status_code, 200)
+                self.assertEqual(telechargement.data, b"rapport de test")
+                telechargement.close()
+
+                debut = datetime.now() + timedelta(days=1)
+                debut = debut.replace(second=0, microsecond=0)
+                fin = debut + timedelta(hours=2)
+                donnees_maintenance = {
+                    "csrf_token": csrf,
+                    "titre": "Maintenance serveur",
+                    "description": "Mise à jour planifiée",
+                    "commence_le": debut.strftime("%Y-%m-%dT%H:%M"),
+                    "termine_le": fin.strftime("%Y-%m-%dT%H:%M"),
+                    "responsable_id": str(responsable),
+                }
+                page = client.get("/maintenances")
+                self.assertEqual(page.status_code, 200)
+                response = client.post(
+                    "/maintenances/creer",
+                    data=donnees_maintenance,
+                )
+                self.assertEqual(response.status_code, 302)
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        maintenance_id = db.execute(
+                            "SELECT id FROM maintenances"
+                        ).fetchone()["id"]
+                response = client.post(
+                    f"/maintenances/{maintenance_id}/statut",
+                    data={"csrf_token": csrf, "statut": "En cours"},
+                )
+                self.assertEqual(response.status_code, 302)
+                response = client.post(
+                    f"/maintenances/{maintenance_id}/statut",
+                    data={"csrf_token": csrf, "statut": "Planifiée"},
+                    follow_redirects=True,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("Transition de statut", response.get_data(as_text=True))
+                response = client.post(
+                    "/maintenances/creer",
+                    data=donnees_maintenance,
+                    follow_redirects=True,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("déjà une maintenance", response.get_data(as_text=True))
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        maintenances = db.execute(
+                            "SELECT id, statut FROM maintenances"
+                        ).fetchall()
+                self.assertEqual(len(maintenances), 1)
+                self.assertEqual(maintenances[0]["statut"], "En cours")
 
                 plateforme.get("/plateforme/entreprises")
                 with plateforme.session_transaction() as session:

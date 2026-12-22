@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Maintenances | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">🔧 Interventions</a>
+    <a class="nav-link active" href="{{ url_for('gestion_maintenances') }}">🗓 Maintenances</a>
+    <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
+    <div class="nav-user">
+        <span>{{ session.get('nom_complet') or session.get('nom_utilisateur') }}</span>
+        <small>{{ session.get('role') }}</small>
+    </div>
+    <form method="POST" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="nav-link nav-logout" type="submit">↩ Déconnexion</button>
+    </form>
+    <div class="side-bottom">
+        <div class="online-dot"></div>
+        {{ entreprise_courante["nom"] if entreprise_courante else "NetWatch" }}
+    </div>
+</aside>
+<main class="main">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <div class="flash-container">
+                {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    {% endwith %}
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">PLANIFICATION / EXPLOITATION</p>
+            <h1>Maintenance préventive</h1>
+            <p class="subtitle">
+                Planifiez les fenêtres d’intervention et évitez les conflits d’affectation.
+            </p>
+        </div>
+        <div class="mode-badge">{{ maintenances|length }} maintenance(s)</div>
+    </header>
+
+    {% if session.get('role') in ['Admin', 'Technicien'] %}
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Planifier une maintenance</h2>
+                <p>Les horaires sont enregistrés selon l’heure locale du serveur.</p>
+            </div>
+        </div>
+        <form method="POST" action="{{ url_for('creer_maintenance') }}" class="user-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field-grid">
+                <div class="field">
+                    <label for="titre">Titre</label>
+                    <input id="titre" name="titre" maxlength="100" required>
+                </div>
+                <div class="field">
+                    <label for="responsable_id">Technicien responsable (facultatif)</label>
+                    <select id="responsable_id" name="responsable_id">
+                        <option value="">Non assigné</option>
+                        {% for technicien in techniciens %}
+                        <option value="{{ technicien['id'] }}">{{ technicien['nom_complet'] }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="commence_le">Début</label>
+                    <input id="commence_le" type="datetime-local" name="commence_le" required>
+                </div>
+                <div class="field">
+                    <label for="termine_le">Fin</label>
+                    <input id="termine_le" type="datetime-local" name="termine_le" required>
+                </div>
+            </div>
+            <div class="field">
+                <label for="description">Description</label>
+                <textarea id="description" name="description" maxlength="3000"
+                          rows="3"></textarea>
+            </div>
+            <button type="submit" class="btn-success">Enregistrer la maintenance</button>
+        </form>
+    </section>
+    {% endif %}
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Calendrier des interventions</h2>
+                <p>Les maintenances actives d’un même technicien ne peuvent pas se chevaucher.</p>
+            </div>
+        </div>
+        {% if maintenances %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Fenêtre</th><th>Maintenance</th><th>Responsable</th>
+                        <th>Statut</th><th>Créée par</th><th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for maintenance in maintenances %}
+                    <tr>
+                        <td>{{ maintenance['commence_le'] }}<br>— {{ maintenance['termine_le'] }}</td>
+                        <td>
+                            <strong>{{ maintenance['titre'] }}</strong>
+                            {% if maintenance['description'] %}
+                            <p>{{ maintenance['description'] }}</p>
+                            {% endif %}
+                        </td>
+                        <td>{{ maintenance['responsable'] or "Non assigné" }}</td>
+                        <td>{{ maintenance['statut'] }}</td>
+                        <td>{{ maintenance['createur'] or "Compte supprimé" }}</td>
+                        <td>
+                            {% if session.get('role') in ['Admin', 'Technicien']
+                                  and maintenance['statut'] == 'Planifiée' %}
+                            <form method="POST"
+                                  action="{{ url_for('modifier_statut_maintenance',
+                                                     maintenance_id=maintenance['id']) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn-secondary" name="statut"
+                                        value="En cours" type="submit">Démarrer</button>
+                                <button class="btn-success" name="statut"
+                                        value="Terminée" type="submit">Terminer</button>
+                                <button class="btn-danger" name="statut"
+                                        value="Annulée" type="submit">Annuler</button>
+                            </form>
+                            {% elif session.get('role') in ['Admin', 'Technicien']
+                                  and maintenance['statut'] == 'En cours' %}
+                            <form method="POST"
+                                  action="{{ url_for('modifier_statut_maintenance',
+                                                     maintenance_id=maintenance['id']) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn-success" name="statut"
+                                        value="Terminée" type="submit">Terminer</button>
+                                <button class="btn-danger" name="statut"
+                                        value="Annulée" type="submit">Annuler</button>
+                            </form>
+                            {% else %}—{% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty">
+            <p>Aucune maintenance planifiée.</p>
+        </div>
+        {% endif %}
+    </section>
+</main>
+</body>
+</html>

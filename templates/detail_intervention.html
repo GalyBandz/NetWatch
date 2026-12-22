@@ -17,6 +17,7 @@
     <a class="nav-link" href="{{ url_for('historique') }}">◷ Historique</a>
     <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
     <a class="nav-link active" href="{{ url_for('liste_interventions') }}">🔧 Interventions</a>
+    <a class="nav-link" href="{{ url_for('gestion_maintenances') }}">🗓 Maintenances</a>
     <a class="nav-link" href="{{ url_for('notifications') }}">♢ Notifications</a>
 
     <div class="side-bottom">
@@ -166,6 +167,95 @@
         <div class="incident-empty">
             <p>Aucune intervention n'a encore été enregistrée.</p>
         </div>
+        {% endif %}
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Commentaires de suivi</h2>
+                <p>{{ commentaires|length }} commentaire(s) lié(s) à cet incident</p>
+            </div>
+        </div>
+        {% if session.get('role') in ['Admin', 'Technicien'] %}
+        <form method="POST"
+              action="{{ url_for('ajouter_commentaire_incident', incident_id=incident['id']) }}"
+              class="intervention-form intervention-form-stacked">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field">
+                <label for="commentaire-suivi">Ajouter un commentaire</label>
+                <textarea id="commentaire-suivi" name="contenu" maxlength="5000"
+                          rows="3" required></textarea>
+            </div>
+            <button class="btn-success" type="submit">Ajouter le commentaire</button>
+        </form>
+        {% endif %}
+        {% if commentaires %}
+        <div class="intervention-history">
+            {% for commentaire in commentaires %}
+            <article class="intervention-entry">
+                <div class="intervention-entry-header">
+                    <strong>{{ commentaire["auteur"] }}</strong>
+                    <time>{{ commentaire["date_creation"] }}</time>
+                </div>
+                <p>{{ commentaire["contenu"] }}</p>
+            </article>
+            {% endfor %}
+        </div>
+        {% else %}
+        <div class="incident-empty"><p>Aucun commentaire pour le moment.</p></div>
+        {% endif %}
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Pièces jointes</h2>
+                <p>{{ pieces_jointes|length }} fichier(s), taille maximale de 8 Mo chacun</p>
+            </div>
+        </div>
+        {% if session.get('role') in ['Admin', 'Technicien'] %}
+        <form method="POST" enctype="multipart/form-data"
+              action="{{ url_for('ajouter_piece_jointe_incident',
+                                 incident_id=incident['id']) }}"
+              class="intervention-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field">
+                <label for="piece-jointe">Ajouter un fichier</label>
+                <input id="piece-jointe" type="file" name="fichier"
+                       accept=".csv,.jpeg,.jpg,.log,.pdf,.png,.txt" required>
+            </div>
+            <button class="btn-success" type="submit">Téléverser</button>
+        </form>
+        {% endif %}
+        {% if pieces_jointes %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr><th>Fichier</th><th>Taille</th><th>Ajouté par</th><th>Date</th><th></th></tr>
+                </thead>
+                <tbody>
+                    {% for piece in pieces_jointes %}
+                    <tr>
+                        <td>{{ piece["nom_fichier"] }}</td>
+                        <td>{{ "%.1f"|format(piece["taille_octets"] / 1024) }} Ko</td>
+                        <td>{{ piece["ajoute_par"] }}</td>
+                        <td>{{ piece["date_ajout"] }}</td>
+                        <td>
+                            <a class="btn-secondary"
+                               href="{{ url_for('telecharger_piece_jointe_incident',
+                                                incident_id=incident['id'],
+                                                piece_jointe_id=piece['id']) }}">
+                                Télécharger
+                            </a>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty"><p>Aucune pièce jointe pour cet incident.</p></div>
         {% endif %}
     </section>
 

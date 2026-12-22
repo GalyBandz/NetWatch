@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sécurité centrale | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">ADMINISTRATION CENTRALE</p>
+    <a class="nav-link" href="{{ url_for('gestion_entreprises') }}">Entreprises</a>
+    <a class="nav-link active" href="{{ url_for('securite_plateforme') }}">Sécurité</a>
+    <div class="nav-user">
+        <span>{{ session.get('nom_utilisateur') }}</span>
+        <small>Super Admin NetWatch</small>
+    </div>
+    <form method="POST" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="nav-link nav-logout" type="submit">↩ Déconnexion</button>
+    </form>
+</aside>
+<main class="main">
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">ADMINISTRATION CENTRALE</p>
+            <h1>Journal de sécurité plateforme</h1>
+            <p class="subtitle">Tentatives d’accès et comptes entreprise concernés.</p>
+        </div>
+    </header>
+    <section class="panel">
+        {% if evenements %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th><th>Entreprise</th><th>Compte</th>
+                        <th>Adresse IP</th><th>Événement</th><th>Sévérité</th><th>Détails</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for evenement in evenements %}
+                    <tr>
+                        <td>{{ evenement['date_evenement'] }}</td>
+                        <td>{{ evenement['entreprise_slug'] or "—" }}</td>
+                        <td>{{ evenement['nom_utilisateur'] or "—" }}</td>
+                        <td>{{ evenement['adresse_ip'] }}</td>
+                        <td>{{ evenement['type_evenement'] }}</td>
+                        <td>{{ evenement['severite'] }}</td>
+                        <td>{{ evenement['details'] }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty"><p>Aucun événement de sécurité enregistré.</p></div>
+        {% endif %}
+    </section>
+</main>
+</body>
+</html>
