@@ -14,7 +14,8 @@ NetWatch est une application locale de supervision réseau construite avec Flask
 - Espaces entreprise à bases SQLite séparées, créés et suspendus par un Super Admin
 - Verrouillage temporaire après cinq échecs de connexion en 15 minutes et journal de sécurité isolé par entreprise
 - Protection CSRF des opérations de formulaire
-- Rapports PDF et CSV
+- Rapports PDF, CSV et Excel (XLSX)
+- Carte topologique interactive avec liaisons Ethernet, fibre, VPN ou Wi-Fi configurées par entreprise
 - Découverte ICMP des réseaux privés RFC1918 autorisés (maximum 256 adresses)
 - Sondes configurables de joignabilité VPN, résolution DNS et expiration TLS
 - Indicateurs de disponibilité sur les contrôles réels et MTTR dans les rapports

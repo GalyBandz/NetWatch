@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Topologie réseau | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link active" href="{{ url_for('topologie') }}">⌘ Topologie</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">🔧 Interventions</a>
+    <a class="nav-link" href="{{ url_for('gestion_maintenances') }}">🗓 Maintenances</a>
+    {% if session.get('role') == 'Admin' %}
+    <a class="nav-link" href="{{ url_for('centre_securite') }}">🔐 Sécurité</a>
+    {% endif %}
+    <div class="nav-user">
+        <span>{{ session.get('nom_complet') or session.get('nom_utilisateur') }}</span>
+        <small>{{ session.get('role') }}</small>
+    </div>
+    <form method="POST" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="nav-link nav-logout" type="submit">↩ Déconnexion</button>
+    </form>
+    <div class="side-bottom">
+        {{ entreprise_courante["nom"] if entreprise_courante else "NetWatch" }}
+    </div>
+</aside>
+<main class="main">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <div class="flash-container">
+                {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    {% endwith %}
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">CARTOGRAPHIE RÉSEAU</p>
+            <h1>Topologie de l’entreprise</h1>
+            <p class="subtitle">Cliquez sur un équipement pour consulter sa fiche; ajoutez les liens physiques ou logiques connus.</p>
+        </div>
+        <div class="mode-badge">{{ equipements|length }} équipement(s) · {{ liaisons|length }} liaison(s)</div>
+    </header>
+
+    {% if session.get('role') == 'Admin' %}
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Déclarer une liaison</h2>
+                <p>Les relations sont enregistrées dans cet espace entreprise uniquement.</p>
+            </div>
+        </div>
+        {% if equipements|length > 1 %}
+        <form method="POST" action="{{ url_for('ajouter_liaison_topologie') }}"
+              class="topology-link-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field">
+                <label for="source_id">Équipement de départ</label>
+                <select id="source_id" name="source_id" required>
+                    {% for equipement in options_equipements %}
+                    <option value="{{ equipement['id'] }}">
+                        {{ equipement['nom'] }} · {{ equipement['ip'] }}
+                    </option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="field">
+                <label for="destination_id">Équipement d’arrivée</label>
+                <select id="destination_id" name="destination_id" required>
+                    {% for equipement in options_equipements %}
+                    <option value="{{ equipement['id'] }}"
+                            {% if loop.index == 2 %}selected{% endif %}>
+                        {{ equipement['nom'] }} · {{ equipement['ip'] }}
+                    </option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="field">
+                <label for="type_liaison">Type</label>
+                <select id="type_liaison" name="type_liaison" required>
+                    {% for type_liaison in types_liaisons %}
+                    <option value="{{ type_liaison }}">{{ type_liaison }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="field">
+                <label for="etiquette">Libellé (facultatif)</label>
+                <input id="etiquette" name="etiquette" maxlength="100"
+                       placeholder="Ex. lien principal">
+            </div>
+            <div class="field">
+                <label for="capacite">Capacité (facultatif)</label>
+                <input id="capacite" name="capacite" maxlength="50"
+                       placeholder="Ex. 1 Gbit/s">
+            </div>
+            <button type="submit" class="btn-success">Ajouter le lien</button>
+        </form>
+        {% else %}
+        <p class="topology-empty">Ajoutez au moins deux équipements pour déclarer une liaison.</p>
+        {% endif %}
+    </section>
+    {% endif %}
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Carte interactive</h2>
+                <p>Les couleurs reflètent l’état connu des équipements; la carte n’infère pas les liens automatiquement.</p>
+            </div>
+        </div>
+        {% if equipements %}
+        <div class="topology-canvas">
+            <svg class="topology-map" viewBox="0 0 {{ largeur }} {{ hauteur }}"
+                 role="img" aria-label="Carte interactive des équipements et de leurs liaisons">
+                {% for liaison in liaisons %}
+                <g class="topology-edge">
+                    <line x1="{{ liaison['x1'] }}" y1="{{ liaison['y1'] }}"
+                          x2="{{ liaison['x2'] }}" y2="{{ liaison['y2'] }}">
+                        <title>
+                            {{ liaison['source_nom'] }} — {{ liaison['destination_nom'] }} ·
+                            {{ liaison['type_liaison'] }}
+                            {% if liaison['capacite'] %} · {{ liaison['capacite'] }}{% endif %}
+                        </title>
+                    </line>
+                    <text x="{{ liaison['x_etiquette'] }}"
+                          y="{{ liaison['y_etiquette'] }}">
+                        {{ liaison['etiquette'] or liaison['type_liaison'] }}
+                    </text>
+                </g>
+                {% endfor %}
+                {% for equipement in equipements %}
+                <a href="{{ url_for('detail_equipement', equipement_id=equipement['id']) }}">
+                    <g class="topology-node {{ 'down' if equipement['statut'] == 'En panne' else 'up' }}">
+                        <title>
+                            {{ equipement['nom'] }} · {{ equipement['ip'] }} ·
+                            {{ equipement['statut'] }}
+                        </title>
+                        <rect x="{{ equipement['x'] - 65 }}"
+                              y="{{ equipement['y'] - 31 }}" width="130" height="62" rx="12">
+                        </rect>
+                        <text class="topology-node-name" x="{{ equipement['x'] }}"
+                              y="{{ equipement['y'] - 3 }}" text-anchor="middle">
+                            {{ equipement['nom'] }}
+                        </text>
+                        <text class="topology-node-ip" x="{{ equipement['x'] }}"
+                              y="{{ equipement['y'] + 17 }}" text-anchor="middle">
+                            {{ equipement['ip'] }}
+                        </text>
+                    </g>
+                </a>
+                {% endfor %}
+            </svg>
+        </div>
+        {% else %}
+        <div class="incident-empty"><p>Aucun équipement à afficher.</p></div>
+        {% endif %}
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Relations configurées</h2>
+                <p>{{ liaisons|length }} liaison(s) entre équipements enregistrées.</p>
+            </div>
+        </div>
+        {% if liaisons %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr><th>Équipement A</th><th>Équipement B</th><th>Type</th>
+                        <th>Libellé</th><th>Capacité</th>
+                        {% if session.get('role') == 'Admin' %}<th>Action</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for liaison in liaisons %}
+                    <tr>
+                        <td>{{ liaison['source_nom'] }}</td>
+                        <td>{{ liaison['destination_nom'] }}</td>
+                        <td>{{ liaison['type_liaison'] }}</td>
+                        <td>{{ liaison['etiquette'] or "—" }}</td>
+                        <td>{{ liaison['capacite'] or "—" }}</td>
+                        {% if session.get('role') == 'Admin' %}
+                        <td>
+                            <form method="POST"
+                                  action="{{ url_for('supprimer_liaison_topologie',
+                                                     liaison_id=liaison['id']) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn-danger" type="submit">Supprimer</button>
+                            </form>
+                        </td>
+                        {% endif %}
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty"><p>Aucune liaison n’est configurée.</p></div>
+        {% endif %}
+    </section>
+</main>
+</body>
+</html>

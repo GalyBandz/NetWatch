@@ -48,6 +48,7 @@
 
     <div class="incident-toplinks">
         <a href="{{ url_for('accueil') }}">← Retour au tableau de bord</a>
+        <a class="btn-secondary" href="{{ url_for('topologie') }}">Carte topologique</a>
         {% if session.get('role') == 'Admin' %}
         <a class="btn-secondary" href="{{ url_for('ajouter_equipement') }}">
             + Ajouter un équipement

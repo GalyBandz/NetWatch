@@ -12,7 +12,7 @@ import app as app_module
 import moteur_supervision
 from alertes_externes import destinataires_configures
 from netwatch_services import decouvrir_hotes, valider_plage_privee
-from reporting import calculer_indicateurs
+from reporting import calculer_indicateurs, creer_rapport_excel
 from sondes_hybrides import sonder_service, valider_sonde
 
 
@@ -33,6 +33,42 @@ class NetworkDiscoveryTests(unittest.TestCase):
 
 
 class ReportingTests(unittest.TestCase):
+    def test_excel_report_contains_summary_and_neutralizes_formula_cells(self):
+        donnee = {
+            "disponibilite": 75.0,
+            "controles_reels": 4,
+            "total_pannes": 1,
+            "total_retablissements": 1,
+            "indisponibilite_minutes": 10.0,
+            "temps_retablissement_moyen": 10.0,
+            "incidents_ouverts": 2,
+            "total_equipements": 3,
+            "evenements": [
+                {
+                    "equipement_nom": "Routeur",
+                    "type_evenement": "Panne",
+                    "description": "=HYPERLINK(\"https://example.invalid\")",
+                    "date_evenement": "2026-01-01 10:00:00",
+                }
+            ],
+        }
+        fichier = creer_rapport_excel(
+            donnee,
+            7,
+            datetime(2026, 1, 1),
+            datetime(2026, 1, 8),
+        )
+        import openpyxl
+
+        classeur = openpyxl.load_workbook(fichier, data_only=False)
+        self.assertEqual(classeur.sheetnames, ["Synthèse", "Événements"])
+        self.assertEqual(classeur["Synthèse"]["B5"].value, 75.0)
+        self.assertEqual(
+            classeur["Événements"]["C2"].value,
+            "'=HYPERLINK(\"https://example.invalid\")",
+        )
+        self.assertNotEqual(classeur["Événements"]["C2"].data_type, "f")
+
     def test_availability_and_recovery_metrics_use_real_checks_and_period_overlap(self):
         start = datetime(2026, 1, 1, 0, 0, 0)
         end = datetime(2026, 1, 2, 0, 0, 0)
@@ -204,6 +240,12 @@ class ExternalAlertTests(unittest.TestCase):
                 self.assertEqual(
                     client.get("/rapports/pdf").mimetype,
                     "application/pdf",
+                )
+                rapport_excel = client.get("/rapports/excel")
+                self.assertEqual(
+                    rapport_excel.mimetype,
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet",
                 )
                 self.assertIn(
                     "equipement_nom",
@@ -499,6 +541,77 @@ class MultiTenantTests(unittest.TestCase):
                     "Équipement historique",
                     page.get_data(as_text=True),
                 )
+                page_topologie = client.get("/topologie")
+                self.assertEqual(page_topologie.status_code, 200)
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        with db:
+                            db.executemany(
+                                """
+                                INSERT INTO equipements (
+                                    nom, type, ip, vlan, statut, mode
+                                ) VALUES (?, ?, ?, ?, 'Disponible', 'DEMO')
+                                """,
+                                [
+                                    ("Routeur A", "Routeur", "192.168.10.1", "Réseau"),
+                                    ("Switch A", "Switch", "192.168.10.2", "VLAN 10"),
+                                ],
+                            )
+                    with closing(app_module.connecter_db()) as db:
+                        equipements_topologie = db.execute(
+                            "SELECT id FROM equipements ORDER BY id"
+                        ).fetchall()
+                with client.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                liaison_formulaire = {
+                    "csrf_token": csrf,
+                    "source_id": str(equipements_topologie[0]["id"]),
+                    "destination_id": str(equipements_topologie[1]["id"]),
+                    "type_liaison": "Ethernet",
+                    "etiquette": "Lien principal",
+                    "capacite": "1 Gbit/s",
+                }
+                response = client.post(
+                    "/topologie/liaisons",
+                    data=liaison_formulaire,
+                )
+                self.assertEqual(response.status_code, 302)
+                page_topologie = client.get("/topologie")
+                contenu_topologie = page_topologie.get_data(as_text=True)
+                self.assertIn("<svg", contenu_topologie)
+                self.assertIn("<line", contenu_topologie)
+                self.assertIn("Lien principal", contenu_topologie)
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        liaison_id = db.execute(
+                            "SELECT id FROM equipement_liaisons"
+                        ).fetchone()["id"]
+                with app_module.contexte_base_tenant(chemin_legacy):
+                    with closing(app_module.connecter_db()) as db:
+                        liaisons_autre_entreprise = db.execute(
+                            "SELECT COUNT(*) FROM equipement_liaisons"
+                        ).fetchone()[0]
+                self.assertEqual(liaisons_autre_entreprise, 0)
+                response = client.post(
+                    "/topologie/liaisons",
+                    data=liaison_formulaire,
+                    follow_redirects=True,
+                )
+                self.assertIn(
+                    "Une liaison existe déjà",
+                    response.get_data(as_text=True),
+                )
+                response = client.post(
+                    f"/topologie/liaisons/{liaison_id}/supprimer",
+                    data={"csrf_token": csrf},
+                )
+                self.assertEqual(response.status_code, 302)
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        nombre_liaisons = db.execute(
+                            "SELECT COUNT(*) FROM equipement_liaisons"
+                        ).fetchone()[0]
+                self.assertEqual(nombre_liaisons, 0)
                 self.assertEqual(client.get("/securite").status_code, 200)
                 with app_module.contexte_base_tenant(chemin_tenant):
                     with closing(app_module.connecter_db()) as db:

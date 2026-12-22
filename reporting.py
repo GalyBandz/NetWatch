@@ -1,4 +1,8 @@
 from datetime import datetime, timezone
+from io import BytesIO
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
 
 
 FORMATS_DATE = ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S")
@@ -111,3 +115,63 @@ def calculer_indicateurs(evenements, verifications, date_debut, date_fin):
             reverse=True,
         ),
     }
+
+
+def creer_rapport_excel(donnees, periode, date_debut, date_fin):
+    classeur = Workbook()
+    synthese = classeur.active
+    synthese.title = "Synthèse"
+    synthese.append(["Indicateur", "Résultat"])
+    synthese.append(["Période analysée (jours)", periode])
+    synthese.append(["Début", date_debut.strftime("%Y-%m-%d %H:%M")])
+    synthese.append(["Fin", date_fin.strftime("%Y-%m-%d %H:%M")])
+    synthese.append(["Disponibilité observée (%)", donnees["disponibilite"]])
+    synthese.append(["Contrôles réels", donnees["controles_reels"]])
+    synthese.append(["Pannes", donnees["total_pannes"]])
+    synthese.append(["Rétablissements", donnees["total_retablissements"]])
+    synthese.append(["Indisponibilité cumulée (minutes)", donnees["indisponibilite_minutes"]])
+    synthese.append(["MTTR (minutes)", donnees["temps_retablissement_moyen"]])
+    synthese.append(["Incidents actuellement ouverts", donnees["incidents_ouverts"]])
+    synthese.append(["Équipements enregistrés", donnees["total_equipements"]])
+
+    evenements = classeur.create_sheet("Événements")
+    evenements.append(
+        ["Équipement", "Type d’événement", "Description", "Date"]
+    )
+    for evenement in donnees["evenements"]:
+        evenements.append([
+            evenement["equipement_nom"],
+            evenement["type_evenement"],
+            evenement["description"],
+            evenement["date_evenement"],
+        ])
+
+    en_tete = PatternFill(fill_type="solid", fgColor="173B70")
+    for feuille in (synthese, evenements):
+        feuille.freeze_panes = "A2"
+        for cellule in feuille[1]:
+            cellule.fill = en_tete
+            cellule.font = Font(color="FFFFFF", bold=True)
+            cellule.alignment = Alignment(vertical="center")
+
+    synthese.column_dimensions["A"].width = 38
+    synthese.column_dimensions["B"].width = 28
+    evenements.column_dimensions["A"].width = 28
+    evenements.column_dimensions["B"].width = 24
+    evenements.column_dimensions["C"].width = 70
+    evenements.column_dimensions["D"].width = 24
+    evenements.auto_filter.ref = evenements.dimensions
+
+    for feuille in (synthese, evenements):
+        for ligne in feuille.iter_rows(min_row=2):
+            for cellule in ligne:
+                if isinstance(cellule.value, str) and cellule.value.lstrip().startswith(
+                    ("=", "+", "-", "@")
+                ):
+                    cellule.value = "'" + cellule.value
+
+    synthese["B5"].number_format = '0.00"%"'
+    sortie = BytesIO()
+    classeur.save(sortie)
+    sortie.seek(0)
+    return sortie

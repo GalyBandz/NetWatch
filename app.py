@@ -38,7 +38,7 @@ from werkzeug.utils import secure_filename
 
 from alertes_externes import destinataires_configures
 from netwatch_services import decouvrir_hotes, valider_plage_privee
-from reporting import calculer_indicateurs
+from reporting import calculer_indicateurs, creer_rapport_excel
 from sondes_hybrides import TYPES_SONDES, sonder_service, valider_sonde
 
 from reportlab.lib import colors
@@ -87,6 +87,7 @@ TENTATIVES_AUTH_MAX = 5
 FENETRE_TENTATIVES_AUTH = timedelta(minutes=15)
 DUREE_BLOCAGE_AUTH = timedelta(minutes=15)
 TYPES_EQUIPEMENTS = ("Routeur", "Switch", "PC", "Serveur", "Autre")
+TYPES_LIAISONS = ("Ethernet", "Fibre", "VPN", "Wi-Fi", "Autre")
 VLANS_AUTORISES = (
     "Réseau",
     "VLAN 10",
@@ -763,6 +764,8 @@ def proteger_formulaires():
         "decouvrir_equipements",
         "surveillances_hybrides",
         "surveillances_supprimer",
+        "ajouter_liaison_topologie",
+        "supprimer_liaison_topologie",
     }
     roles_technicien = {
         "simuler_panne",
@@ -897,6 +900,23 @@ def initialiser_db(creer_admin=True, charger_donnees_demo=True):
                 statut TEXT NOT NULL DEFAULT 'Disponible',
                 mode TEXT NOT NULL DEFAULT 'DEMO',
                 derniere_verification TEXT
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS equipement_liaisons (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                equipement_source_id INTEGER NOT NULL,
+                equipement_destination_id INTEGER NOT NULL,
+                type_liaison TEXT NOT NULL,
+                etiquette TEXT NOT NULL DEFAULT '',
+                capacite TEXT NOT NULL DEFAULT '',
+                cree_le TEXT NOT NULL,
+                CHECK (equipement_source_id < equipement_destination_id),
+                UNIQUE (equipement_source_id, equipement_destination_id),
+                FOREIGN KEY (equipement_source_id)
+                    REFERENCES equipements(id) ON DELETE CASCADE,
+                FOREIGN KEY (equipement_destination_id)
+                    REFERENCES equipements(id) ON DELETE CASCADE
             )
         """)
         db.execute("""
@@ -1836,6 +1856,32 @@ def exporter_rapport_csv():
         mimetype="text/csv",
         as_attachment=True,
         download_name=f"netwatch_rapport_{periode}_jours.csv",
+    )
+
+
+@app.route("/rapports/excel")
+def exporter_rapport_excel():
+    periode = request.args.get("periode", default=7, type=int)
+    if periode not in (7, 30, 90):
+        periode = 7
+
+    maintenant = datetime.now()
+    date_debut = maintenant - timedelta(days=periode)
+    donnees = charger_donnees_rapport(periode, maintenant)
+    export = creer_rapport_excel(
+        donnees,
+        periode,
+        date_debut,
+        maintenant,
+    )
+    return send_file(
+        export,
+        mimetype=(
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        ),
+        as_attachment=True,
+        download_name=f"netwatch_rapport_{periode}_jours.xlsx",
     )
 
 
@@ -4384,6 +4430,157 @@ def gestion_equipements():
         disponibles=disponibles,
         en_panne=en_panne
     )
+
+
+@app.route("/topologie")
+def topologie():
+    with closing(connecter_db()) as db:
+        lignes_equipements = db.execute(
+            """
+            SELECT id, nom, ip, type, statut
+            FROM equipements
+            ORDER BY id
+            """
+        ).fetchall()
+        lignes_liaisons = db.execute(
+            """
+            SELECT l.*, source.nom AS source_nom,
+                   destination.nom AS destination_nom
+            FROM equipement_liaisons l
+            JOIN equipements source ON source.id = l.equipement_source_id
+            JOIN equipements destination
+              ON destination.id = l.equipement_destination_id
+            ORDER BY l.id
+            """
+        ).fetchall()
+
+    equipements = []
+    positions = {}
+    for index, ligne in enumerate(lignes_equipements):
+        equipement = dict(ligne)
+        equipement["x"] = 100 + (index % 5) * 210
+        equipement["y"] = 80 + (index // 5) * 150
+        equipements.append(equipement)
+        positions[equipement["id"]] = (equipement["x"], equipement["y"])
+
+    liaisons = []
+    for ligne in lignes_liaisons:
+        liaison = dict(ligne)
+        liaison["x1"], liaison["y1"] = positions[
+            liaison["equipement_source_id"]
+        ]
+        liaison["x2"], liaison["y2"] = positions[
+            liaison["equipement_destination_id"]
+        ]
+        liaison["x_etiquette"] = (liaison["x1"] + liaison["x2"]) / 2
+        liaison["y_etiquette"] = (liaison["y1"] + liaison["y2"]) / 2 - 8
+        liaisons.append(liaison)
+
+    colonnes = min(5, max(1, len(equipements)))
+    rangees = (len(equipements) + 4) // 5
+    largeur = max(320, colonnes * 210 + 40)
+    hauteur = max(180, rangees * 150 + 30)
+    with closing(connecter_db()) as db:
+        options_equipements = db.execute(
+            "SELECT id, nom, ip FROM equipements ORDER BY nom"
+        ).fetchall()
+
+    return render_template(
+        "topologie.html",
+        equipements=equipements,
+        liaisons=liaisons,
+        options_equipements=options_equipements,
+        types_liaisons=TYPES_LIAISONS,
+        largeur=largeur,
+        hauteur=hauteur,
+    )
+
+
+@app.route("/topologie/liaisons", methods=["POST"])
+def ajouter_liaison_topologie():
+    try:
+        source_id = int(request.form.get("source_id", ""))
+        destination_id = int(request.form.get("destination_id", ""))
+    except ValueError:
+        flash("Sélectionnez deux équipements valides.", "warning")
+        return redirect(url_for("topologie"))
+
+    type_liaison = request.form.get("type_liaison", "").strip()
+    etiquette = request.form.get("etiquette", "").strip()
+    capacite = request.form.get("capacite", "").strip()
+    if source_id == destination_id or min(source_id, destination_id) < 1:
+        flash("Une liaison doit relier deux équipements différents.", "warning")
+        return redirect(url_for("topologie"))
+    if type_liaison not in TYPES_LIAISONS:
+        flash("Sélectionnez un type de liaison valide.", "warning")
+        return redirect(url_for("topologie"))
+    if len(etiquette) > 100 or len(capacite) > 50:
+        flash("Le libellé est limité à 100 caractères et la capacité à 50.", "warning")
+        return redirect(url_for("topologie"))
+
+    source_id, destination_id = sorted((source_id, destination_id))
+    with closing(connecter_db()) as db:
+        existants = db.execute(
+            """
+            SELECT COUNT(*) FROM equipements
+            WHERE id IN (?, ?)
+            """,
+            (source_id, destination_id),
+        ).fetchone()[0]
+        if existants != 2:
+            flash("Un des équipements sélectionnés est introuvable.", "warning")
+            return redirect(url_for("topologie"))
+        try:
+            with db:
+                db.execute(
+                    """
+                    INSERT INTO equipement_liaisons (
+                        equipement_source_id, equipement_destination_id,
+                        type_liaison, etiquette, capacite, cree_le
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        source_id,
+                        destination_id,
+                        type_liaison,
+                        etiquette,
+                        capacite,
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    ),
+                )
+        except sqlite3.IntegrityError:
+            flash("Une liaison existe déjà entre ces équipements.", "warning")
+            return redirect(url_for("topologie"))
+
+    enregistrer_activite(
+        "topologie",
+        "Liaison réseau ajoutée",
+        f"Équipements #{source_id} et #{destination_id} · {type_liaison}",
+        source="interface",
+    )
+    flash("Liaison réseau ajoutée à la topologie.", "success")
+    return redirect(url_for("topologie"))
+
+
+@app.route("/topologie/liaisons/<int:liaison_id>/supprimer", methods=["POST"])
+def supprimer_liaison_topologie(liaison_id):
+    with closing(connecter_db()) as db:
+        with db:
+            resultat = db.execute(
+                "DELETE FROM equipement_liaisons WHERE id = ?",
+                (liaison_id,),
+            )
+    if resultat.rowcount:
+        enregistrer_activite(
+            "topologie",
+            "Liaison réseau supprimée",
+            f"Liaison #{liaison_id}",
+            source="interface",
+        )
+        flash("Liaison réseau supprimée.", "success")
+    else:
+        flash("Liaison introuvable.", "warning")
+    return redirect(url_for("topologie"))
 
 
 def erreurs_equipement(valeurs, types, vlans):

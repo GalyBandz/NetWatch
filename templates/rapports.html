@@ -78,6 +78,7 @@
         <div class="export-actions">
             <a class="btn-export-pdf" href="{{ url_for('exporter_rapport_pdf', periode=periode) }}">Télécharger le rapport PDF</a>
             <a class="btn-secondary" href="{{ url_for('exporter_rapport_csv', periode=periode) }}">Exporter CSV</a>
+            <a class="btn-secondary" href="{{ url_for('exporter_rapport_excel', periode=periode) }}">Exporter Excel</a>
         </div>
         <p class="report-period">
             Période analysée : du {{ date_debut }} au {{ date_fin }}

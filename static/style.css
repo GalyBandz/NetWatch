@@ -2860,3 +2860,98 @@ textarea:focus-visible {
     cursor: wait;
     opacity: 0.72;
 }
+
+.topology-link-form {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    align-items: end;
+    gap: 14px;
+    padding: 0 23px 23px;
+}
+
+.topology-link-form .field label {
+    display: block;
+    margin-bottom: 7px;
+    font-weight: 600;
+}
+
+.topology-link-form input,
+.topology-link-form select {
+    width: 100%;
+    min-height: 42px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #fff;
+    color: var(--text);
+    font: inherit;
+}
+
+.topology-canvas {
+    overflow: auto;
+    padding: 16px 22px 22px;
+}
+
+.topology-map {
+    display: block;
+    width: 100%;
+    min-width: 650px;
+    height: auto;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background-color: #f8fbff;
+    background-image:
+        linear-gradient(rgba(107, 132, 166, 0.08) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(107, 132, 166, 0.08) 1px, transparent 1px);
+    background-size: 24px 24px;
+}
+
+.topology-edge line {
+    stroke: #64748b;
+    stroke-width: 3;
+}
+
+.topology-edge text {
+    fill: #334155;
+    font-size: 11px;
+    paint-order: stroke;
+    stroke: #f8fbff;
+    stroke-width: 5px;
+    stroke-linejoin: round;
+    text-anchor: middle;
+}
+
+.topology-node {
+    cursor: pointer;
+}
+
+.topology-node rect {
+    fill: #e8f7ef;
+    stroke: #15945d;
+    stroke-width: 2;
+}
+
+.topology-node.down rect {
+    fill: #fff0f2;
+    stroke: #d63b4a;
+}
+
+.topology-node text {
+    pointer-events: none;
+}
+
+.topology-node-name {
+    fill: #162536;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.topology-node-ip {
+    fill: #62748b;
+    font-size: 10px;
+}
+
+.topology-empty {
+    padding: 0 23px 20px;
+    color: var(--muted);
+}
