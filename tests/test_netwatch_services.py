@@ -107,8 +107,29 @@ class ExternalAlertTests(unittest.TestCase):
                 ],
             )
 
+    def test_tenant_alerts_do_not_inherit_another_tenants_recipients(self):
+        with patch.dict(
+            os.environ,
+            {
+                "NETWATCH_ALERT_EMAIL_TO": "legacy@example.com",
+                "NETWATCH_CLIENT_TEST_ALERT_EMAIL_TO": "client@example.com",
+            },
+            clear=True,
+        ):
+            self.assertEqual(
+                destinataires_configures("client-test"),
+                [("email", "client@example.com")],
+            )
+            self.assertEqual(
+                destinataires_configures("netwatch"),
+                [("email", "legacy@example.com")],
+            )
+
     def test_state_changes_commit_and_are_queued_for_the_engine(self):
         ancien_chemin = app_module.DB_PATH
+        ancien_catalogue = app_module.TENANT_CATALOG_PATH
+        ancien_dossier_tenants = app_module.TENANT_DATA_DIR
+        ancien_catalogue_initialise = app_module.CATALOG_INITIALIZED_PATH
         ancien_etat_initialisation = app_module.INITIALISATION_DB_EN_COURS
         fichier_temporaire = tempfile.NamedTemporaryFile(
             suffix=".db",
@@ -118,10 +139,19 @@ class ExternalAlertTests(unittest.TestCase):
         fichier_temporaire.close()
         try:
             app_module.DB_PATH = chemin_temporaire
+            app_module.TENANT_CATALOG_PATH = chemin_temporaire.parent / (
+                chemin_temporaire.stem + "_catalogue.db"
+            )
+            app_module.TENANT_DATA_DIR = chemin_temporaire.parent / (
+                chemin_temporaire.stem + "_tenants"
+            )
+            app_module.CATALOG_INITIALIZED_PATH = None
             app_module.INITIALISATION_DB_EN_COURS = False
             with patch.dict(os.environ, {
                 "NETWATCH_ADMIN_USERNAME": "testadmin",
                 "NETWATCH_ADMIN_PASSWORD": "TestAdmin123!Secure",
+                "NETWATCH_SUPERADMIN_USERNAME": "testplatform",
+                "NETWATCH_SUPERADMIN_PASSWORD": "TestPlatform123!Secure",
                 "NETWATCH_ALERT_EMAIL_TO": "ops@example.com",
             }, clear=False):
                 app_module.initialiser_db()
@@ -223,6 +253,232 @@ class ExternalAlertTests(unittest.TestCase):
                 self.assertEqual(statuts, ["sent", "sent", "sent", "sent"])
         finally:
             app_module.DB_PATH = ancien_chemin
+            app_module.TENANT_CATALOG_PATH = ancien_catalogue
+            app_module.TENANT_DATA_DIR = ancien_dossier_tenants
+            app_module.CATALOG_INITIALIZED_PATH = ancien_catalogue_initialise
             app_module.INITIALISATION_DB_EN_COURS = ancien_etat_initialisation
             gc.collect()
             chemin_temporaire.unlink(missing_ok=True)
+
+
+class MultiTenantTests(unittest.TestCase):
+    def test_platform_creates_separate_database_and_tenant_login_uses_it(self):
+        ancien_chemin = app_module.DB_PATH
+        ancien_catalogue = app_module.TENANT_CATALOG_PATH
+        ancien_dossier_tenants = app_module.TENANT_DATA_DIR
+        ancien_catalogue_initialise = app_module.CATALOG_INITIALIZED_PATH
+        ancien_etat_initialisation = app_module.INITIALISATION_DB_EN_COURS
+        repertoire_temporaire = tempfile.TemporaryDirectory()
+        racine = Path(repertoire_temporaire.name)
+        chemin_legacy = racine / "supervision.db"
+        app_module.DB_PATH = chemin_legacy
+        app_module.TENANT_CATALOG_PATH = racine / "catalogue.db"
+        app_module.TENANT_DATA_DIR = racine / "tenants"
+        app_module.CATALOG_INITIALIZED_PATH = None
+        app_module.INITIALISATION_DB_EN_COURS = False
+        ancienne_config_test = app_module.app.config.get("TESTING")
+        app_module.app.config["TESTING"] = True
+
+        identifiant_platforme = "TestPlatformAdmin123!"
+        mot_de_passe_entreprise = "TenantAdmin123!Secure"
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "NETWATCH_ADMIN_USERNAME": "legacyadmin",
+                    "NETWATCH_ADMIN_PASSWORD": "LegacyAdmin123!Secure",
+                    "NETWATCH_SUPERADMIN_USERNAME": "platformadmin",
+                    "NETWATCH_SUPERADMIN_PASSWORD": identifiant_platforme,
+                },
+                clear=False,
+            ):
+                app_module.initialiser_db()
+                with closing(app_module.connecter_db()) as db:
+                    with db:
+                        db.execute(
+                            """
+                            INSERT INTO equipements (
+                                nom, type, ip, vlan, statut, mode
+                            ) VALUES (
+                                'Équipement historique', 'Serveur',
+                                '192.168.10.99', 'Réseau', 'Disponible', 'DEMO'
+                            )
+                            """
+                        )
+
+                plateforme = app_module.app.test_client()
+                plateforme.get("/plateforme/connexion")
+                with plateforme.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                response = plateforme.post(
+                    "/plateforme/connexion",
+                    data={
+                        "csrf_token": csrf,
+                        "nom_utilisateur": "platformadmin",
+                        "mot_de_passe": identifiant_platforme,
+                    },
+                )
+                self.assertEqual(response.status_code, 302)
+
+                self.assertEqual(
+                    plateforme.get("/plateforme/entreprises").status_code,
+                    200,
+                )
+                with plateforme.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                response = plateforme.post(
+                    "/plateforme/entreprises",
+                    data={
+                        "csrf_token": csrf,
+                        "nom": "Entreprise de test",
+                        "slug": "client-test",
+                        "nom_complet": "Administrateur Client",
+                        "nom_utilisateur": "legacyadmin",
+                        "mot_de_passe": mot_de_passe_entreprise,
+                    },
+                )
+                self.assertEqual(response.status_code, 302)
+
+                tenant = app_module.rechercher_tenant(slug="client-test")
+                self.assertIsNotNone(tenant)
+                chemin_tenant = app_module.chemin_db_tenant(tenant)
+                self.assertNotEqual(chemin_tenant, chemin_legacy)
+                self.assertTrue(chemin_tenant.is_file())
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        utilisateurs = db.execute(
+                            "SELECT nom_utilisateur FROM utilisateurs"
+                        ).fetchall()
+                        equipements = db.execute(
+                            "SELECT nom FROM equipements"
+                        ).fetchall()
+                self.assertEqual(
+                    [utilisateur["nom_utilisateur"] for utilisateur in utilisateurs],
+                    ["legacyadmin"],
+                )
+                self.assertEqual(equipements, [])
+                self.assertNotIn(
+                    "Équipement historique",
+                    [equipement["nom"] for equipement in equipements],
+                )
+
+                client = app_module.app.test_client()
+                client.get("/login")
+                with client.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                response = client.post(
+                    "/login",
+                    data={
+                        "csrf_token": csrf,
+                        "slug_entreprise": "client-test",
+                        "nom_utilisateur": "legacyadmin",
+                        "mot_de_passe": mot_de_passe_entreprise,
+                    },
+                )
+                self.assertEqual(response.status_code, 302)
+                with client.session_transaction() as session:
+                    self.assertEqual(session["tenant_id"], tenant["id"])
+                    self.assertEqual(session["tenant_slug"], "client-test")
+
+                    self.assertEqual(
+                        client.get("/plateforme/entreprises").status_code,
+                        302,
+                    )
+                page = client.get("/equipements")
+                self.assertEqual(page.status_code, 302)
+                self.assertIn("/compte/mot-de-passe", page.headers["Location"])
+                client.get("/compte/mot-de-passe")
+                with client.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                response = client.post(
+                    "/compte/mot-de-passe",
+                    data={
+                        "csrf_token": csrf,
+                        "mot_de_passe_actuel": mot_de_passe_entreprise,
+                        "nouveau_mot_de_passe": "TenantUpdated123!Secure",
+                        "confirmation": "TenantUpdated123!Secure",
+                    },
+                )
+                self.assertEqual(response.status_code, 302)
+                page = client.get("/equipements")
+                self.assertEqual(page.status_code, 200)
+                self.assertNotIn(
+                    "Équipement historique",
+                    page.get_data(as_text=True),
+                )
+
+                plateforme.get("/plateforme/entreprises")
+                with plateforme.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                response = plateforme.post(
+                    f"/plateforme/entreprises/{tenant['id']}/statut",
+                    data={"csrf_token": csrf, "actif": "0"},
+                )
+                self.assertEqual(response.status_code, 302)
+                response = client.get("/equipements")
+                self.assertEqual(response.status_code, 302)
+                self.assertIn("/login", response.headers["Location"])
+
+                legacy = app_module.app.test_client()
+                legacy.get("/login")
+                with legacy.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                response = legacy.post(
+                    "/login",
+                    data={
+                        "csrf_token": csrf,
+                        "slug_entreprise": "netwatch",
+                        "nom_utilisateur": "legacyadmin",
+                        "mot_de_passe": "LegacyAdmin123!Secure",
+                    },
+                )
+                self.assertEqual(response.status_code, 302)
+                with legacy.session_transaction() as session:
+                    self.assertEqual(session["tenant_slug"], "netwatch")
+        finally:
+            app_module.DB_PATH = ancien_chemin
+            app_module.TENANT_CATALOG_PATH = ancien_catalogue
+            app_module.TENANT_DATA_DIR = ancien_dossier_tenants
+            app_module.CATALOG_INITIALIZED_PATH = ancien_catalogue_initialise
+            app_module.INITIALISATION_DB_EN_COURS = ancien_etat_initialisation
+            app_module.app.config["TESTING"] = ancienne_config_test
+            gc.collect()
+            repertoire_temporaire.cleanup()
+
+    def test_monitoring_engine_runs_each_active_tenant_database(self):
+        bases = [
+            Path("netwatch-default.db"),
+            Path("netwatch-client.db"),
+        ]
+        entreprises = [
+            {"id": 1, "slug": "netwatch", "nom": "NetWatch"},
+            {"id": 2, "slug": "client-test", "nom": "Client test"},
+        ]
+        bases_visitees = []
+        files_traitees = []
+
+        options_demo = []
+
+        def noter_cycle(**kwargs):
+            bases_visitees.append(app_module.chemin_db_actuel())
+            options_demo.append(kwargs["charger_donnees_demo"])
+
+        def noter_file():
+            files_traitees.append(app_module.chemin_db_actuel())
+
+        with (
+            patch.object(app_module, "initialiser_catalogue"),
+            patch.object(app_module, "tenants_actifs", return_value=entreprises),
+            patch.object(
+                app_module,
+                "chemin_db_tenant",
+                side_effect=bases,
+            ),
+            patch.object(moteur_supervision, "cycle_verification", side_effect=noter_cycle),
+            patch.object(moteur_supervision, "traiter_file_alertes", side_effect=noter_file),
+        ):
+            moteur_supervision.cycle_tous_tenants()
+
+        self.assertEqual(bases_visitees, bases)
+        self.assertEqual(options_demo, [True, False])
+        self.assertEqual(files_traitees, bases)

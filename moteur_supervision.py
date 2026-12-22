@@ -84,8 +84,15 @@ def appliquer_etat_reel(equipement, est_accessible):
     )
 
 
-def cycle_verification():
-    app_module.initialiser_db()
+def cycle_verification(charger_donnees_demo=None):
+    if charger_donnees_demo is None:
+        charger_donnees_demo = (
+            app_module.slug_tenant_actuel()
+            == app_module.TENANT_DEFAULT_SLUG
+        )
+    app_module.initialiser_db(
+        charger_donnees_demo=charger_donnees_demo,
+    )
     maintenant = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     print("\n===== CYCLE NETWATCH =====")
     print(maintenant)
@@ -212,14 +219,29 @@ def traiter_file_alertes():
                     )
 
 
+def cycle_tous_tenants():
+    app_module.initialiser_catalogue()
+    for tenant in app_module.tenants_actifs():
+        with app_module.contexte_base_tenant(
+            app_module.chemin_db_tenant(tenant),
+            tenant["slug"],
+        ):
+            print(f"\n===== ENTREPRISE : {tenant['nom']} ({tenant['slug']}) =====")
+            cycle_verification(
+                charger_donnees_demo=(
+                    tenant["slug"] == app_module.TENANT_DEFAULT_SLUG
+                )
+            )
+            traiter_file_alertes()
+
+
 def main():
-    app_module.initialiser_db()
+    app_module.initialiser_catalogue()
     print("Moteur NetWatch démarré.")
-    print(f"Intervalle : {INTERVALLE} secondes")
+    print(f"Intervalle par entreprise : {INTERVALLE} secondes")
 
     while True:
-        cycle_verification()
-        traiter_file_alertes()
+        cycle_tous_tenants()
         time.sleep(INTERVALLE)
 
 

@@ -21,7 +21,7 @@
 
     <div class="side-bottom">
         <div class="online-dot"></div>
-        Laboratoire réseau
+        {{ entreprise_courante["nom"] if entreprise_courante else "Laboratoire réseau" }}
         <small>Mode démonstration</small>
     </div>
 </aside>

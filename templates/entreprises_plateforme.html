@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Entreprises | Administration NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">ADMINISTRATION CENTRALE</p>
+    <a class="nav-link active" href="{{ url_for('gestion_entreprises') }}">Entreprises</a>
+    <div class="nav-user">
+        <span>{{ session.get('nom_utilisateur', 'Super Admin') }}</span>
+        <small>Super Admin NetWatch</small>
+    </div>
+    <a class="nav-link" href="{{ url_for('changer_mot_de_passe_plateforme') }}">
+        🔒 Mot de passe
+    </a>
+    <form method="POST" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="nav-link nav-logout" type="submit">↩ Déconnexion</button>
+    </form>
+</aside>
+<main class="main">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <div class="flash-container">
+                {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    {% endwith %}
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">SAAS / MULTI-ENTREPRISES</p>
+            <h1>Espaces clients</h1>
+            <p class="subtitle">
+                Chaque entreprise possède sa propre base SQLite et ses comptes isolés.
+            </p>
+        </div>
+        <div class="mode-badge">{{ entreprises|length }} entreprise(s)</div>
+    </header>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Créer un espace entreprise</h2>
+                <p>Le compte administrateur initial devra changer son mot de passe.</p>
+            </div>
+        </div>
+        <form method="POST" class="user-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field-grid">
+                <div class="field">
+                    <label for="nom">Nom de l’entreprise</label>
+                    <input id="nom" name="nom" maxlength="100" required>
+                </div>
+                <div class="field">
+                    <label for="slug">Code entreprise pour la connexion</label>
+                    <input id="slug" name="slug" pattern="[a-z0-9][a-z0-9-]{1,48}[a-z0-9]"
+                           minlength="3" maxlength="50" required>
+                </div>
+                <div class="field">
+                    <label for="nom_complet">Nom du premier administrateur</label>
+                    <input id="nom_complet" name="nom_complet" maxlength="100" required>
+                </div>
+                <div class="field">
+                    <label for="nom_utilisateur">Identifiant administrateur</label>
+                    <input id="nom_utilisateur" name="nom_utilisateur"
+                           pattern="[A-Za-z0-9._-]{3,50}" required>
+                </div>
+                <div class="field">
+                    <label for="mot_de_passe">Mot de passe temporaire</label>
+                    <input id="mot_de_passe" type="password" name="mot_de_passe"
+                           autocomplete="new-password" required>
+                </div>
+            </div>
+            <p class="password-policy">
+                12 caractères minimum avec une minuscule, une majuscule, un chiffre et un symbole.
+            </p>
+            <button type="submit" class="btn-success">Créer l’espace isolé</button>
+        </form>
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Entreprises enregistrées</h2>
+                <p>La base existante NetWatch est conservée comme premier espace.</p>
+            </div>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Entreprise</th>
+                        <th>Code connexion</th>
+                        <th>Base de données</th>
+                        <th>État</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for entreprise in entreprises %}
+                    <tr>
+                        <td>{{ entreprise["nom"] }}</td>
+                        <td>{{ entreprise["slug"] }}</td>
+                        <td>{{ "Base existante" if entreprise["slug"] == "netwatch"
+                               else "Base isolée" }}</td>
+                        <td>
+                            <span class="status {{ 'up' if entreprise['actif'] else 'down' }}">
+                                {{ "Active" if entreprise["actif"] else "Suspendue" }}
+                            </span>
+                        </td>
+                        <td>
+                            <form method="POST"
+                                  action="{{ url_for('modifier_statut_entreprise',
+                                                     tenant_id=entreprise['id']) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <input type="hidden" name="actif"
+                                       value="{{ 0 if entreprise['actif'] else 1 }}">
+                                <button class="{{ 'btn-danger' if entreprise['actif']
+                                                 else 'btn-success' }}" type="submit">
+                                    {{ "Suspendre" if entreprise["actif"] else "Réactiver" }}
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+</main>
+</body>
+</html>

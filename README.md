@@ -9,6 +9,7 @@ NetWatch est une application locale de supervision réseau construite avec Flask
 - Tableau de bord avec indicateurs, graphiques et alertes
 - Gestion des équipements, incidents, interventions et notifications
 - Rôles `Admin`, `Technicien`, `Consultation` et `Direction` (lecture seule)
+- Espaces entreprise à bases SQLite séparées, créés et suspendus par un Super Admin
 - Protection CSRF des opérations de formulaire
 - Rapports PDF et CSV
 - Découverte ICMP des réseaux privés RFC1918 autorisés (maximum 256 adresses)
@@ -17,6 +18,30 @@ NetWatch est une application locale de supervision réseau construite avec Flask
 - Journal d’activité filtrable et exportable
 - Sauvegardes SQLite téléchargeables et restauration validée
 - Moteur de supervision des équipements configurés en mode `REAL`
+
+## Espaces entreprise (socle multi-tenant)
+
+La base `supervision.db` et ses comptes existants sont conservés sans copie et
+rattachés à l’espace initial dont le code de connexion est `netwatch`. Les nouvelles
+entreprises sont créées depuis `/plateforme/entreprises` par le Super Admin; chaque
+espace reçoit sa propre base SQLite dans `data/tenants/`. Les comptes, équipements,
+incidents, journaux et sauvegardes restent isolés par espace. Le moteur parcourt
+séquentiellement les espaces actifs. Un espace suspendu ne peut plus se connecter ni
+être supervisé par le moteur.
+
+Au premier démarrage, NetWatch crée un compte Super Admin. Définissez avant le
+démarrage `NETWATCH_SUPERADMIN_USERNAME` et `NETWATCH_SUPERADMIN_PASSWORD` pour éviter
+la génération d’un mot de passe temporaire dans le terminal. Sans ces variables, un
+mot de passe fort est généré et affiché une seule fois; le Super Admin doit le changer
+à sa première connexion. La connexion centrale est sur
+<http://127.0.0.1:5000/plateforme/connexion>. Les clients utilisent `/login` avec leur
+code entreprise, leur identifiant et leur mot de passe.
+
+Cette étape ajoute l’isolation SQLite et l’administration des espaces; elle ne rend
+pas encore NetWatch prêt pour une exploitation SaaS publique. La base catalogue,
+l’authentification multi-facteur, les permissions personnalisées, la haute
+disponibilité et la migration vers PostgreSQL restent à réaliser et à valider avant
+toute exposition Internet. Gardez toutes les bases et sauvegardes hors de Git.
 
 ## Prérequis
 
@@ -90,10 +115,18 @@ $env:TWILIO_FROM_NUMBER = "+15005550006"
 $env:TWILIO_WHATSAPP_FROM = "whatsapp:+14155238886"
 ```
 
-Les alertes sont mises en file dans la base locale et livrées par `moteur_supervision.py`;
-les échecs sont journalisés et réessayés jusqu’à cinq fois. Exécutez un seul moteur par
-base SQLite. Les numéros et identifiants Twilio doivent être compatibles avec le compte,
+Les alertes sont mises en file dans la base de chaque entreprise et livrées par
+`moteur_supervision.py`; les échecs sont journalisés et réessayés jusqu’à cinq fois.
+Exécutez un seul moteur pour le catalogue d’entreprises. Les numéros et identifiants
+Twilio doivent être compatibles avec le compte,
 le pays et le mode de destination activé chez le fournisseur.
+Les variables `NETWATCH_ALERT_*_TO` configurent les destinataires de l’espace
+`netwatch` existant. Pour un autre espace, configurez des variables dédiées telles
+que `NETWATCH_CLIENT_TEST_ALERT_EMAIL_TO`, `NETWATCH_CLIENT_TEST_ALERT_SMS_TO` ou
+`NETWATCH_CLIENT_TEST_ALERT_WHATSAPP_TO` (code entreprise converti en majuscules,
+tirets remplacés par des soulignés). Les identifiants SMTP/Twilio restent des
+identifiants de transport communs; les destinataires ne sont jamais repris d’un autre
+espace.
 
 ## Données locales et sécurité
 

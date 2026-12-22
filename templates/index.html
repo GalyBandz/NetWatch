@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>NetWatch | Supervision réseau</title>
+    <title>{{ entreprise_courante["nom"] if entreprise_courante else "NetWatch" }} | Supervision réseau</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
@@ -35,7 +35,7 @@
 
     <div class="side-bottom">
         <div class="online-dot"></div>
-        Laboratoire réseau
+        {{ entreprise_courante["nom"] if entreprise_courante else "Laboratoire réseau" }}
         <small>Mode démonstration</small>
     </div>
 </aside>

@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Administration NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <div class="auth-shell">
+        <div class="auth-layout">
+            <aside class="auth-side-panel">
+                <div class="auth-brand">Net<span>Watch</span></div>
+                <p class="eyebrow eyebrow-light">ADMINISTRATION CENTRALE</p>
+                <h1>Gestion sécurisée des entreprises</h1>
+                <p class="auth-subtitle">
+                    Gérez les espaces clients isolés et leur accès à la plateforme.
+                </p>
+            </aside>
+            <div class="auth-card">
+                <div class="auth-brand auth-brand-inline">Net<span>Watch</span></div>
+                <h2>Super Admin</h2>
+                <p class="auth-subtitle">Connexion réservée à l’équipe NetWatch.</p>
+                {% with messages = get_flashed_messages(with_categories=true) %}
+                    {% if messages %}
+                        <div class="flash-container auth-flash">
+                            {% for categorie, message in messages %}
+                                <div class="flash-message {{ categorie }}">{{ message }}</div>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+                {% endwith %}
+                <form method="POST" class="auth-form">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <div class="field">
+                        <label for="nom_utilisateur">Identifiant</label>
+                        <input id="nom_utilisateur" name="nom_utilisateur" required
+                               autocomplete="username">
+                    </div>
+                    <div class="field">
+                        <label for="mot_de_passe">Mot de passe</label>
+                        <input id="mot_de_passe" type="password" name="mot_de_passe"
+                               required autocomplete="current-password">
+                    </div>
+                    <button type="submit" class="btn-primary btn-full">Se connecter</button>
+                </form>
+                <p class="password-policy">
+                    <a href="{{ url_for('login') }}">Retour à la connexion entreprise</a>
+                </p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

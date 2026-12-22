@@ -48,7 +48,7 @@
                     <span class="status-pill small-pill"><span class="pulse"></span> Ready</span>
                 </div>
                 <h2>Connexion</h2>
-                <p class="auth-subtitle">Accédez à la supervision réseau et aux interventions.</p>
+                <p class="auth-subtitle">Accédez à l’espace de supervision de votre entreprise.</p>
 
                 {% with messages = get_flashed_messages(with_categories=true) %}
                     {% if messages %}
@@ -64,6 +64,11 @@
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
                     <div class="field">
+                        <label for="slug_entreprise">Code entreprise</label>
+                        <input id="slug_entreprise" type="text" name="slug_entreprise"
+                               value="{{ slug_entreprise }}" required autocomplete="organization">
+                    </div>
+                    <div class="field">
                         <label for="nom_utilisateur">Identifiant</label>
                         <input id="nom_utilisateur" type="text" name="nom_utilisateur" required autocomplete="username">
                     </div>
@@ -75,6 +80,10 @@
 
                     <button type="submit" class="btn-primary btn-full">Se connecter</button>
                 </form>
+                <p class="password-policy">
+                    Administration de la plateforme :
+                    <a href="{{ url_for('connexion_plateforme') }}">connexion Super Admin</a>
+                </p>
             </div>
         </div>
     </div>

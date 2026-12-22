@@ -13,8 +13,13 @@ ENV/
 
 # Local databases and backups may contain real users and operational data
 *.db
+*.db-*
+*.db-journal
 *.sqlite
 *.sqlite3
+*.sqlite-*
+*.sqlite3-*
+/data/
 sauvegardes/
 
 # Logs and editor/OS files

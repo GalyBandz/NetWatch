@@ -12,12 +12,16 @@ class ConfigurationAlerteInvalide(RuntimeError):
     pass
 
 
-def destinataires_configures():
+def destinataires_configures(tenant_slug=None):
     destinataires = []
+    prefixe = "NETWATCH_ALERT"
+    if tenant_slug and tenant_slug != "netwatch":
+        suffixe = tenant_slug.upper().replace("-", "_")
+        prefixe = f"NETWATCH_{suffixe}_ALERT"
     for variable, canal in (
-        ("NETWATCH_ALERT_EMAIL_TO", "email"),
-        ("NETWATCH_ALERT_SMS_TO", "sms"),
-        ("NETWATCH_ALERT_WHATSAPP_TO", "whatsapp"),
+        (f"{prefixe}_EMAIL_TO", "email"),
+        (f"{prefixe}_SMS_TO", "sms"),
+        (f"{prefixe}_WHATSAPP_TO", "whatsapp"),
     ):
         for cible in os.environ.get(variable, "").split(","):
             cible = cible.strip()

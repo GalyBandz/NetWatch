@@ -1,8 +1,20 @@
 
-from flask import Flask, render_template, redirect, url_for, flash, request, session
-from flask import send_file, jsonify
+from flask import (
+    Flask,
+    flash,
+    g,
+    has_request_context,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+    url_for,
+)
 import csv
 import io
+import logging
 from contextlib import closing
 from io import BytesIO
 import ipaddress
@@ -15,6 +27,10 @@ from xml.sax.saxutils import escape
 import secrets
 import hmac
 import re
+import threading
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import os
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -38,6 +54,7 @@ from reportlab.platypus import (
 )
 
 app = Flask(__name__)
+LOGGER = logging.getLogger("netwatch.app")
 
 app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
@@ -45,6 +62,17 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("FLASK_COOKIE_SECURE") == "1"
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "supervision.db"
+TENANT_CATALOG_PATH = BASE_DIR / "data" / "netwatch_catalog.db"
+TENANT_DATA_DIR = BASE_DIR / "data" / "tenants"
+TENANT_DEFAULT_SLUG = "netwatch"
+TENANT_DB_OVERRIDE = ContextVar("netwatch_tenant_db_path", default=None)
+TENANT_SLUG_OVERRIDE = ContextVar("netwatch_tenant_slug", default=None)
+SKIP_DB_AUTO_INITIALIZATION = ContextVar(
+    "netwatch_skip_db_auto_initialization",
+    default=False,
+)
+CATALOG_INITIALIZATION_LOCK = threading.Lock()
+CATALOG_INITIALIZED_PATH = None
 STATUT_RESOLU = "Résolu"
 STATUT_EN_PANNE = "En panne"
 SQL_WHERE = " WHERE "
@@ -100,9 +128,26 @@ class ConnexionSQLite(sqlite3.Connection):
             self.close()
 
 
-def _schema_db_est_initialise():
+def chemin_db_actuel():
+    chemin_force = TENANT_DB_OVERRIDE.get()
+    if chemin_force is not None:
+        return Path(chemin_force)
+
     try:
-        with closing(sqlite3.connect(DB_PATH)) as probe:
+        from flask import g, has_request_context
+
+        if has_request_context():
+            return Path(g.get("tenant_db_path", DB_PATH))
+    except RuntimeError:
+        pass
+
+    return Path(DB_PATH)
+
+
+def _schema_db_est_initialise(chemin_db=None):
+    chemin_db = Path(chemin_db or chemin_db_actuel())
+    try:
+        with closing(sqlite3.connect(chemin_db)) as probe:
             resultat = probe.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'equipements'"
             ).fetchone()
@@ -114,20 +159,198 @@ def _schema_db_est_initialise():
 def connecter_db():
     global INITIALISATION_DB_EN_COURS
 
-    if not DB_PATH.exists():
-        DB_PATH.touch()
+    chemin_db = chemin_db_actuel()
+    chemin_db.parent.mkdir(parents=True, exist_ok=True)
+    if not chemin_db.exists():
+        chemin_db.touch()
 
-    if not INITIALISATION_DB_EN_COURS and not _schema_db_est_initialise():
+    if (
+        not INITIALISATION_DB_EN_COURS
+        and not SKIP_DB_AUTO_INITIALIZATION.get()
+        and not _schema_db_est_initialise(chemin_db)
+    ):
         INITIALISATION_DB_EN_COURS = True
         try:
-            initialiser_db()
+            initialiser_db(
+                charger_donnees_demo=(chemin_db == Path(DB_PATH))
+            )
         finally:
             INITIALISATION_DB_EN_COURS = False
 
-    connexion = sqlite3.connect(DB_PATH, factory=ConnexionSQLite)
+    connexion = sqlite3.connect(chemin_db, factory=ConnexionSQLite)
     connexion.row_factory = sqlite3.Row
     connexion.execute("PRAGMA foreign_keys = ON")
     return connexion
+
+
+@contextmanager
+def contexte_base_tenant(chemin_db, slug=None):
+    jeton = TENANT_DB_OVERRIDE.set(Path(chemin_db))
+    jeton_slug = TENANT_SLUG_OVERRIDE.set(slug)
+    try:
+        yield
+    finally:
+        TENANT_DB_OVERRIDE.reset(jeton)
+        TENANT_SLUG_OVERRIDE.reset(jeton_slug)
+
+
+def slug_tenant_actuel():
+    slug = TENANT_SLUG_OVERRIDE.get()
+    if slug:
+        return slug
+    if has_request_context():
+        tenant = getattr(g, "tenant", None)
+        if tenant is not None:
+            return tenant["slug"]
+    return TENANT_DEFAULT_SLUG
+
+
+def connecter_catalogue():
+    TENANT_CATALOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    connexion = sqlite3.connect(TENANT_CATALOG_PATH, timeout=30)
+    connexion.row_factory = sqlite3.Row
+    connexion.execute("PRAGMA foreign_keys = ON")
+    return connexion
+
+
+def initialiser_catalogue():
+    global CATALOG_INITIALIZED_PATH
+    chemin_catalogue = Path(TENANT_CATALOG_PATH)
+    if CATALOG_INITIALIZED_PATH == chemin_catalogue and chemin_catalogue.is_file():
+        return
+
+    with CATALOG_INITIALIZATION_LOCK:
+        if CATALOG_INITIALIZED_PATH == chemin_catalogue and chemin_catalogue.is_file():
+            return
+
+        with closing(connecter_catalogue()) as catalogue:
+            with catalogue:
+                catalogue.execute("""
+                    CREATE TABLE IF NOT EXISTS entreprises (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        slug TEXT NOT NULL UNIQUE,
+                        nom TEXT NOT NULL,
+                        fichier_db TEXT NOT NULL UNIQUE,
+                        actif INTEGER NOT NULL DEFAULT 1,
+                        date_creation TEXT NOT NULL
+                    )
+                """)
+                catalogue.execute("""
+                    CREATE TABLE IF NOT EXISTS administrateurs_plateforme (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        nom_utilisateur TEXT NOT NULL UNIQUE,
+                        mot_de_passe_hash TEXT NOT NULL,
+                        actif INTEGER NOT NULL DEFAULT 1,
+                        derniere_connexion TEXT,
+                        must_change_password INTEGER NOT NULL DEFAULT 0
+                    )
+                """)
+                colonnes_admin = {
+                    colonne["name"]
+                    for colonne in catalogue.execute(
+                        "PRAGMA table_info(administrateurs_plateforme)"
+                    ).fetchall()
+                }
+                if "must_change_password" not in colonnes_admin:
+                    catalogue.execute(
+                        """
+                        ALTER TABLE administrateurs_plateforme
+                        ADD COLUMN must_change_password
+                        INTEGER NOT NULL DEFAULT 0
+                        """
+                    )
+                catalogue.execute(
+                    """
+                    INSERT OR IGNORE INTO entreprises (
+                        slug, nom, fichier_db, actif, date_creation
+                    ) VALUES (?, ?, ?, 1, ?)
+                    """,
+                    (
+                        TENANT_DEFAULT_SLUG,
+                        "NetWatch",
+                        DB_PATH.name,
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    ),
+                )
+
+                administrateurs = catalogue.execute(
+                    "SELECT COUNT(*) FROM administrateurs_plateforme"
+                ).fetchone()[0]
+                if not administrateurs:
+                    nom_super_admin = os.environ.get(
+                        "NETWATCH_SUPERADMIN_USERNAME",
+                        "superadmin",
+                    ).strip()
+                    if not re.fullmatch(r"[A-Za-z0-9._-]{3,50}", nom_super_admin):
+                        raise ValueError(
+                            "NETWATCH_SUPERADMIN_USERNAME doit contenir de 3 à 50 "
+                            "caractères alphanumériques, point, tiret ou souligné."
+                        )
+                    mot_de_passe_super_admin = os.environ.get(
+                        "NETWATCH_SUPERADMIN_PASSWORD"
+                    )
+                    if (
+                        mot_de_passe_super_admin
+                        and not mot_de_passe_valide(mot_de_passe_super_admin)
+                    ):
+                        raise ValueError(
+                            "NETWATCH_SUPERADMIN_PASSWORD doit respecter la "
+                            "politique de mot de passe NetWatch."
+                        )
+                    if not mot_de_passe_super_admin:
+                        mot_de_passe_super_admin = generer_mot_de_passe_initial()
+                        print(
+                            "Compte Super Admin NetWatch initialisé. "
+                            f"Identifiant : {nom_super_admin} | Mot de passe "
+                            f"temporaire : {mot_de_passe_super_admin}"
+                        )
+                    catalogue.execute(
+                        """
+                        INSERT OR IGNORE INTO administrateurs_plateforme (
+                            nom_utilisateur, mot_de_passe_hash, actif,
+                            must_change_password
+                        ) VALUES (?, ?, 1, ?)
+                        """,
+                        (
+                            nom_super_admin,
+                            generate_password_hash(mot_de_passe_super_admin),
+                            int(not os.environ.get("NETWATCH_SUPERADMIN_PASSWORD")),
+                        ),
+                    )
+        CATALOG_INITIALIZED_PATH = chemin_catalogue
+
+
+def rechercher_tenant(slug=None, tenant_id=None):
+    initialiser_catalogue()
+    with closing(connecter_catalogue()) as catalogue:
+        if tenant_id is not None:
+            tenant = catalogue.execute(
+                "SELECT * FROM entreprises WHERE id = ?",
+                (tenant_id,),
+            ).fetchone()
+        else:
+            tenant = catalogue.execute(
+                "SELECT * FROM entreprises WHERE slug = ?",
+                (slug or TENANT_DEFAULT_SLUG,),
+            ).fetchone()
+    return tenant
+
+
+def tenants_actifs():
+    initialiser_catalogue()
+    with closing(connecter_catalogue()) as catalogue:
+        return catalogue.execute(
+            "SELECT * FROM entreprises WHERE actif = 1 ORDER BY id"
+        ).fetchall()
+
+
+def chemin_db_tenant(tenant):
+    if tenant["slug"] == TENANT_DEFAULT_SLUG:
+        return Path(DB_PATH)
+    nom_fichier = tenant["fichier_db"]
+    if not re.fullmatch(r"[a-f0-9]{32}\.db", nom_fichier):
+        raise ValueError("Nom de base entreprise invalide dans le catalogue.")
+    return TENANT_DATA_DIR / nom_fichier
 
 
 def generer_csrf_token():
@@ -162,9 +385,51 @@ def generer_mot_de_passe_initial():
     return "".join(mot_de_passe)
 
 
+def initialiser_base_entreprise(chemin_db, nom_admin, nom_complet, mot_de_passe):
+    chemin_db = Path(chemin_db)
+    chemin_db.parent.mkdir(parents=True, exist_ok=True)
+    with contexte_base_tenant(chemin_db):
+        jeton = SKIP_DB_AUTO_INITIALIZATION.set(True)
+        try:
+            initialiser_db(
+                creer_admin=False,
+                charger_donnees_demo=False,
+            )
+            with closing(connecter_db()) as db:
+                with db:
+                    db.execute(
+                        """
+                        INSERT INTO utilisateurs (
+                            nom_utilisateur,
+                            nom_complet,
+                            mot_de_passe_hash,
+                            role,
+                            actif,
+                            must_change_password
+                        ) VALUES (?, ?, ?, 'Admin', 1, 1)
+                        """,
+                        (
+                            nom_admin,
+                            nom_complet,
+                            generate_password_hash(mot_de_passe),
+                        ),
+                    )
+        finally:
+            SKIP_DB_AUTO_INITIALIZATION.reset(jeton)
+
+
 @app.context_processor
 def inject_csrf_token():
     return {"csrf_token": generer_csrf_token}
+
+
+@app.context_processor
+def inject_contexte_entreprise():
+    return {
+        "entreprise_courante": getattr(g, "tenant", None)
+        if has_request_context()
+        else None
+    }
 
 
 def utilisateur_connecte():
@@ -187,6 +452,53 @@ def autorise_roles(*roles):
 
 
 @app.before_request
+def charger_contexte_entreprise():
+    initialiser_catalogue()
+
+    if session.get("platform_user_id"):
+        with closing(connecter_catalogue()) as catalogue:
+            administrateur = catalogue.execute(
+                """
+                SELECT id, nom_utilisateur, actif, must_change_password
+                FROM administrateurs_plateforme
+                WHERE id = ? AND actif = 1
+                """,
+                (session["platform_user_id"],),
+            ).fetchone()
+        if administrateur is None:
+            session.clear()
+        else:
+            g.platform_user = administrateur
+            if (
+                administrateur["must_change_password"]
+                and request.endpoint not in {
+                    "changer_mot_de_passe_plateforme",
+                    "logout",
+                }
+            ):
+                return redirect(url_for("changer_mot_de_passe_plateforme"))
+            return None
+
+    tenant_id = session.get("tenant_id")
+    if tenant_id is None and session.get("user_id"):
+        tenant = rechercher_tenant(slug=TENANT_DEFAULT_SLUG)
+    elif tenant_id is not None:
+        tenant = rechercher_tenant(tenant_id=tenant_id)
+    else:
+        tenant = None
+
+    if tenant is not None and tenant["actif"]:
+        g.tenant = tenant
+        g.tenant_db_path = chemin_db_tenant(tenant)
+        session.setdefault("tenant_id", tenant["id"])
+        session.setdefault("tenant_slug", tenant["slug"])
+    elif tenant_id is not None or session.get("user_id"):
+        session.clear()
+
+    return None
+
+
+@app.before_request
 def proteger_formulaires():
     if (
         request.endpoint == "static"
@@ -195,10 +507,28 @@ def proteger_formulaires():
     ):
         return None
 
-    if request.endpoint == "login":
+    if request.endpoint in {"login", "connexion_plateforme"}:
         if request.method == "POST":
             return verifier_csrf()
         return None
+
+    endpoints_plateforme = {
+        "gestion_entreprises",
+        "modifier_statut_entreprise",
+        "changer_mot_de_passe_plateforme",
+    }
+    if session.get("platform_user_id"):
+        if request.endpoint in endpoints_plateforme:
+            if request.method == "POST":
+                return verifier_csrf()
+            return None
+        if request.endpoint == "logout":
+            return verifier_csrf() if request.method == "POST" else None
+        return redirect(url_for("gestion_entreprises"))
+
+    if request.endpoint in endpoints_plateforme:
+        flash("Connectez-vous avec un compte Super Admin NetWatch.", "warning")
+        return redirect(url_for("connexion_plateforme"))
 
     if request.endpoint == "logout" and request.method == "GET":
         return redirect(url_for("accueil"))
@@ -325,7 +655,16 @@ def set_parametre(cle, valeur):
         )
 
 
-def initialiser_db():
+def dossier_sauvegardes_actuel():
+    tenant = getattr(g, "tenant", None) if has_request_context() else None
+    slug = tenant["slug"] if tenant is not None else TENANT_DEFAULT_SLUG
+    dossier = BASE_DIR / "sauvegardes"
+    if slug != TENANT_DEFAULT_SLUG:
+        dossier = dossier / slug
+    return dossier
+
+
+def initialiser_db(creer_admin=True, charger_donnees_demo=True):
     with connecter_db() as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS equipements (
@@ -519,7 +858,7 @@ def initialiser_db():
         nombre_utilisateurs = db.execute(
             "SELECT COUNT(*) FROM utilisateurs"
         ).fetchone()[0]
-        if nombre_utilisateurs == 0:
+        if nombre_utilisateurs == 0 and creer_admin:
             nom_admin = os.environ.get("NETWATCH_ADMIN_USERNAME", "admin").strip()
             if not re.fullmatch(r"[A-Za-z0-9._-]{3,50}", nom_admin):
                 raise ValueError(
@@ -571,32 +910,33 @@ def initialiser_db():
                 (cle, valeur),
             )
 
-        db.execute(
-            """
-            DELETE FROM equipements
-            WHERE nom IN (
-                'PC-Direction',
-                'PC-Comptabilite',
-                'PC-RH',
-                'PC-Informatique',
-                'Serveur-Web',
-                'Serveur-DNS'
+        if charger_donnees_demo:
+            db.execute(
+                """
+                DELETE FROM equipements
+                WHERE nom IN (
+                    'PC-Direction',
+                    'PC-Comptabilite',
+                    'PC-RH',
+                    'PC-Informatique',
+                    'Serveur-Web',
+                    'Serveur-DNS'
+                )
+                """
             )
-            """
-        )
 
-        for nom, type_eq, ip, vlan in EQUIPEMENTS_INITIAUX:
-            mode = "DEMO" if ip == "192.168.10.1" or type_eq == "Switch" else "REAL"
-            db.execute("""
-                INSERT INTO equipements
-                (nom, type, ip, vlan, statut, mode)
-                VALUES (?, ?, ?, ?, 'Disponible', ?)
-                ON CONFLICT(nom) DO UPDATE SET
-                    type = excluded.type,
-                    ip = excluded.ip,
-                    vlan = excluded.vlan,
-                    mode = excluded.mode
-            """, (nom, type_eq, ip, vlan, mode))
+            for nom, type_eq, ip, vlan in EQUIPEMENTS_INITIAUX:
+                mode = "DEMO" if ip == "192.168.10.1" or type_eq == "Switch" else "REAL"
+                db.execute("""
+                    INSERT INTO equipements
+                    (nom, type, ip, vlan, statut, mode)
+                    VALUES (?, ?, ?, ?, 'Disponible', ?)
+                    ON CONFLICT(nom) DO UPDATE SET
+                        type = excluded.type,
+                        ip = excluded.ip,
+                        vlan = excluded.vlan,
+                        mode = excluded.mode
+                """, (nom, type_eq, ip, vlan, mode))
 
 
 def enregistrer_verification(equipement, resultat, mode, detail=""):
@@ -699,7 +1039,7 @@ def creer_notification(
 
 
 def programmer_alertes_externes(db, titre, message):
-    destinataires = destinataires_configures()
+    destinataires = destinataires_configures(slug_tenant_actuel())
     if not destinataires:
         return
 
@@ -1415,21 +1755,38 @@ def exporter_rapport_pdf():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    if session.get("platform_user_id"):
+        return redirect(url_for("gestion_entreprises"))
+
     if utilisateur_connecte() is not None:
         return redirect(url_for("accueil"))
 
     if request.method == "POST":
+        slug_entreprise = request.form.get(
+            "slug_entreprise",
+            TENANT_DEFAULT_SLUG,
+        ).strip().lower()
         nom_utilisateur = request.form.get("nom_utilisateur", "").strip()
         mot_de_passe = request.form.get("mot_de_passe", "")
 
-        with closing(connecter_db()) as db:
-            utilisateur = db.execute(
-                "SELECT * FROM utilisateurs WHERE nom_utilisateur = ? AND actif = 1",
-                (nom_utilisateur,),
-            ).fetchone()
+        tenant = rechercher_tenant(slug=slug_entreprise)
+        utilisateur = None
+        if tenant is not None and tenant["actif"]:
+            g.tenant = tenant
+            g.tenant_db_path = chemin_db_tenant(tenant)
+            with closing(connecter_db()) as db:
+                utilisateur = db.execute(
+                    """
+                    SELECT * FROM utilisateurs
+                    WHERE nom_utilisateur = ? AND actif = 1
+                    """,
+                    (nom_utilisateur,),
+                ).fetchone()
 
         if utilisateur and check_password_hash(utilisateur["mot_de_passe_hash"], mot_de_passe):
             session.clear()
+            session["tenant_id"] = tenant["id"]
+            session["tenant_slug"] = tenant["slug"]
             session["user_id"] = utilisateur["id"]
             session["role"] = utilisateur["role"]
             session["nom_utilisateur"] = utilisateur["nom_utilisateur"]
@@ -1455,16 +1812,227 @@ def login():
             flash("Connexion réussie. Bienvenue dans NetWatch.", "success")
             return redirect(url_for("accueil"))
 
+        flash("Entreprise, identifiant ou mot de passe incorrect.", "danger")
+
+    return render_template(
+        "login.html",
+        slug_entreprise=request.form.get("slug_entreprise", TENANT_DEFAULT_SLUG),
+    )
+
+
+@app.route("/plateforme/connexion", methods=["GET", "POST"])
+def connexion_plateforme():
+    if session.get("platform_user_id"):
+        return redirect(url_for("gestion_entreprises"))
+
+    if request.method == "POST":
+        nom_utilisateur = request.form.get("nom_utilisateur", "").strip()
+        mot_de_passe = request.form.get("mot_de_passe", "")
+        with closing(connecter_catalogue()) as catalogue:
+            administrateur = catalogue.execute(
+                """
+                SELECT * FROM administrateurs_plateforme
+                WHERE nom_utilisateur = ? AND actif = 1
+                """,
+                (nom_utilisateur,),
+            ).fetchone()
+
+        if administrateur and check_password_hash(
+            administrateur["mot_de_passe_hash"],
+            mot_de_passe,
+        ):
+            session.clear()
+            session["platform_user_id"] = administrateur["id"]
+            session["nom_utilisateur"] = administrateur["nom_utilisateur"]
+            with closing(connecter_catalogue()) as catalogue:
+                with catalogue:
+                    catalogue.execute(
+                        """
+                        UPDATE administrateurs_plateforme
+                        SET derniere_connexion = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            administrateur["id"],
+                        ),
+                    )
+            if administrateur["must_change_password"]:
+                return redirect(url_for("changer_mot_de_passe_plateforme"))
+            return redirect(url_for("gestion_entreprises"))
+
         flash("Identifiant ou mot de passe incorrect.", "danger")
 
-    return render_template("login.html")
+    return render_template("connexion_plateforme.html")
+
+
+@app.route("/plateforme/mot-de-passe", methods=["GET", "POST"])
+def changer_mot_de_passe_plateforme():
+    administrateur = getattr(g, "platform_user", None)
+    if administrateur is None:
+        return redirect(url_for("connexion_plateforme"))
+
+    if request.method == "POST":
+        actuel = request.form.get("mot_de_passe_actuel", "")
+        nouveau = request.form.get("nouveau_mot_de_passe", "")
+        confirmation = request.form.get("confirmation", "")
+        with closing(connecter_catalogue()) as catalogue:
+            compte = catalogue.execute(
+                """
+                SELECT mot_de_passe_hash
+                FROM administrateurs_plateforme WHERE id = ?
+                """,
+                (administrateur["id"],),
+            ).fetchone()
+
+        if not check_password_hash(compte["mot_de_passe_hash"], actuel):
+            flash("Le mot de passe actuel est incorrect.", "danger")
+        elif nouveau != confirmation:
+            flash("La confirmation ne correspond pas au nouveau mot de passe.", "warning")
+        elif not mot_de_passe_valide(nouveau):
+            flash(
+                "Le nouveau mot de passe doit contenir au moins 12 caractères, "
+                "une minuscule, une majuscule, un chiffre et un symbole.",
+                "warning",
+            )
+        elif check_password_hash(compte["mot_de_passe_hash"], nouveau):
+            flash("Choisissez un mot de passe différent de l'ancien.", "warning")
+        else:
+            with closing(connecter_catalogue()) as catalogue:
+                with catalogue:
+                    catalogue.execute(
+                        """
+                        UPDATE administrateurs_plateforme
+                        SET mot_de_passe_hash = ?, must_change_password = 0
+                        WHERE id = ?
+                        """,
+                        (generate_password_hash(nouveau), administrateur["id"]),
+                    )
+            session["csrf_token"] = secrets.token_urlsafe(32)
+            return redirect(url_for("gestion_entreprises"))
+
+    return render_template(
+        "changer_mot_de_passe_plateforme.html",
+        changement_obligatoire=bool(administrateur["must_change_password"]),
+    )
+
+
+@app.route("/plateforme/entreprises", methods=["GET", "POST"])
+def gestion_entreprises():
+    if request.method == "POST":
+        nom = request.form.get("nom", "").strip()
+        slug = request.form.get("slug", "").strip().lower()
+        nom_admin = request.form.get("nom_utilisateur", "").strip()
+        nom_complet = request.form.get("nom_complet", "").strip()
+        mot_de_passe = request.form.get("mot_de_passe", "")
+
+        if not nom or len(nom) > 100:
+            flash("Le nom de l’entreprise est obligatoire (100 caractères maximum).", "warning")
+        elif not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{1,48}[a-z0-9])", slug):
+            flash(
+                "Le code entreprise doit contenir de 3 à 50 caractères "
+                "minuscules, chiffres ou tirets.",
+                "warning",
+            )
+        elif slug == TENANT_DEFAULT_SLUG:
+            flash("Ce code est réservé à l’espace existant.", "warning")
+        elif not re.fullmatch(r"[A-Za-z0-9._-]{3,50}", nom_admin):
+            flash("L’identifiant administrateur est invalide.", "warning")
+        elif not nom_complet or len(nom_complet) > 100:
+            flash("Le nom de l’administrateur est obligatoire.", "warning")
+        elif not mot_de_passe_valide(mot_de_passe):
+            flash(
+                "Le mot de passe doit contenir au moins 12 caractères, "
+                "une minuscule, une majuscule, un chiffre et un symbole.",
+                "warning",
+            )
+        elif rechercher_tenant(slug=slug) is not None:
+            flash("Ce code entreprise est déjà utilisé.", "warning")
+        else:
+            identifiant_db = f"{uuid.uuid4().hex}.db"
+            chemin_db = TENANT_DATA_DIR / identifiant_db
+            try:
+                initialiser_base_entreprise(
+                    chemin_db,
+                    nom_admin,
+                    nom_complet,
+                    mot_de_passe,
+                )
+                with closing(connecter_catalogue()) as catalogue:
+                    with catalogue:
+                        catalogue.execute(
+                            """
+                            INSERT INTO entreprises (
+                                slug, nom, fichier_db, actif, date_creation
+                            ) VALUES (?, ?, ?, 1, ?)
+                            """,
+                            (
+                                slug,
+                                nom,
+                                identifiant_db,
+                                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            ),
+                        )
+            except sqlite3.IntegrityError:
+                flash("Ce code entreprise ou identifiant administrateur existe déjà.", "warning")
+            except (OSError, sqlite3.Error, ValueError):
+                LOGGER.exception("Échec de création de l’entreprise %s", slug)
+                flash("La création de l’entreprise a échoué.", "danger")
+            else:
+                flash("Entreprise créée avec sa base de données isolée.", "success")
+                return redirect(url_for("gestion_entreprises"))
+            finally:
+                tenant = rechercher_tenant(slug=slug)
+                if tenant is None:
+                    for suffixe in ("", "-wal", "-shm"):
+                        fichier_temporaire = Path(f"{chemin_db}{suffixe}")
+                        if fichier_temporaire.exists():
+                            fichier_temporaire.unlink()
+
+    entreprises = []
+    with closing(connecter_catalogue()) as catalogue:
+        entreprises = catalogue.execute(
+            "SELECT * FROM entreprises ORDER BY id"
+        ).fetchall()
+    return render_template("entreprises_plateforme.html", entreprises=entreprises)
+
+
+@app.route("/plateforme/entreprises/<int:tenant_id>/statut", methods=["POST"])
+def modifier_statut_entreprise(tenant_id):
+    try:
+        actif = int(request.form.get("actif", ""))
+    except ValueError:
+        actif = -1
+    if actif not in (0, 1):
+        flash("Statut d’entreprise invalide.", "warning")
+        return redirect(url_for("gestion_entreprises"))
+
+    with closing(connecter_catalogue()) as catalogue:
+        with catalogue:
+            resultat = catalogue.execute(
+                "UPDATE entreprises SET actif = ? WHERE id = ?",
+                (actif, tenant_id),
+            )
+    if resultat.rowcount != 1:
+        flash("Entreprise introuvable.", "warning")
+    else:
+        flash(
+            "Entreprise réactivée." if actif else "Entreprise suspendue.",
+            "success",
+        )
+    return redirect(url_for("gestion_entreprises"))
 
 
 @app.route("/logout", methods=["POST"])
 def logout():
+    administrateur_plateforme = bool(session.get("platform_user_id"))
     session.clear()
     flash("Vous avez été déconnecté.", "info")
-    return redirect(url_for("login"))
+    return redirect(
+        url_for("connexion_plateforme")
+        if administrateur_plateforme
+        else url_for("login")
+    )
 
 
 @app.route("/compte/mot-de-passe", methods=["GET", "POST"])
@@ -1990,7 +2558,7 @@ def parametres_supervision():
         "seuil_indisponibilite": get_parametre("seuil_indisponibilite", "1"),
         "retention_jours": get_parametre("retention_jours", "365"),
     }
-    dossiers_sauvegardes = BASE_DIR / "sauvegardes"
+    dossiers_sauvegardes = dossier_sauvegardes_actuel()
     sauvegardes = []
     if dossiers_sauvegardes.exists():
         sauvegardes = sorted(
@@ -2010,15 +2578,15 @@ def parametres_supervision():
 
 @app.route("/parametres/sauvegarder", methods=["POST"])
 def creer_sauvegarde():
-    dossiers_sauvegardes = BASE_DIR / "sauvegardes"
-    dossiers_sauvegardes.mkdir(exist_ok=True)
+    dossiers_sauvegardes = dossier_sauvegardes_actuel()
+    dossiers_sauvegardes.mkdir(parents=True, exist_ok=True)
     nom_fichier = (
         f"supervision_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.db"
     )
     destination = dossiers_sauvegardes / nom_fichier
 
     try:
-        with sqlite3.connect(DB_PATH) as source:
+        with sqlite3.connect(chemin_db_actuel()) as source:
             with sqlite3.connect(destination) as copie:
                 source.backup(copie)
     except sqlite3.Error as erreur:
@@ -2045,7 +2613,7 @@ def creer_sauvegarde():
 
 @app.route("/parametres/sauvegardes/<path:nom_fichier>/telecharger")
 def telecharger_sauvegarde(nom_fichier):
-    dossier = (BASE_DIR / "sauvegardes").resolve()
+    dossier = dossier_sauvegardes_actuel().resolve()
     fichier = (dossier / nom_fichier).resolve()
     if not fichier.is_relative_to(dossier) or not fichier.is_file():
         flash("Sauvegarde introuvable.", "warning")
@@ -2065,7 +2633,8 @@ def restaurer_sauvegarde():
         flash("Sélectionnez un fichier de sauvegarde SQLite .db.", "warning")
         return redirect(url_for("parametres_supervision"))
 
-    temporaire = BASE_DIR / f"restauration_{secrets.token_hex(8)}.db"
+    chemin_base = chemin_db_actuel()
+    temporaire = chemin_base.parent / f"restauration_{secrets.token_hex(8)}.db"
     try:
         fichier.save(temporaire)
         with sqlite3.connect(temporaire) as verification:
@@ -2080,7 +2649,7 @@ def restaurer_sauvegarde():
             }
             if not {"equipements", "incidents", "utilisateurs"} <= tables:
                 raise sqlite3.DatabaseError("structure NetWatch invalide")
-        os.replace(temporaire, DB_PATH)
+        os.replace(temporaire, chemin_base)
     except (sqlite3.DatabaseError, OSError):
         if temporaire.exists():
             temporaire.unlink()
