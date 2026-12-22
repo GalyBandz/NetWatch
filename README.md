@@ -16,7 +16,7 @@ NetWatch est une application locale de supervision réseau construite avec Flask
 - Protection CSRF des opérations de formulaire
 - Rapports PDF, CSV et Excel (XLSX)
 - Carte topologique interactive avec liaisons Ethernet, fibre, VPN ou Wi-Fi configurées par entreprise
-- API Edge avec jetons révocables par entreprise, limitation à 120 requêtes par minute et collecte de métriques hôte
+- API Edge avec jetons révocables, limitation par jeton, mesures hôte et tampon local hors-ligne
 - Découverte ICMP des réseaux privés RFC1918 autorisés (maximum 256 adresses)
 - Sondes configurables de joignabilité VPN, résolution DNS et expiration TLS
 - Indicateurs de disponibilité sur les contrôles réels et MTTR dans les rapports
@@ -148,14 +148,30 @@ dispose de son espace API :
 
 - `GET /api/v1/<code-entreprise>/equipements` retourne son inventaire.
 - `POST /api/v1/<code-entreprise>/mesures` reçoit des valeurs JSON de CPU, mémoire,
-  disque et latence pour un équipement déjà enregistré. La date de collecte doit
-  être ISO 8601 avec fuseau; le corps est limité à 32 Ko.
+  disque et latence pour un équipement déjà enregistré. Chaque envoi inclut un
+  `sample_id` UUID stable pour rendre les reprises idempotentes. La date de collecte
+  doit être ISO 8601 avec fuseau; le corps est limité à 32 Ko.
 - La spécification OpenAPI est disponible dans [`docs/openapi.yaml`](./docs/openapi.yaml).
 
 Les appels exigent `Authorization: Bearer <jeton>` et sont limités à 120 requêtes
 par minute et par jeton. Révoquez tout jeton d’agent perdu ou remplacé. L’agent
-Edge autonome, son tampon hors-ligne, SNMPv3 et les webhooks ne sont pas encore
-implémentés.
+Edge utilise `NETWATCH_EDGE_API_URL`, `NETWATCH_EDGE_TOKEN`,
+`NETWATCH_EDGE_EQUIPMENT_ID` et garde les mesures en attente dans une base SQLite
+locale (`NETWATCH_EDGE_BUFFER_DB`) lors d’une coupure. Lancez-le avec
+`python edge_agent.py`; la file est rejouée dès que l’API répond de nouveau.
+Le tampon par défaut est `~/.netwatch/edge-buffer.sqlite3`; les identifiants sont
+fournis par variables d’environnement et ne sont pas écrits dans ce fichier.
+Exemple PowerShell pour un serveur local :
+
+```powershell
+$env:NETWATCH_EDGE_API_URL = "http://127.0.0.1:5000/api/v1/netwatch/mesures"
+$env:NETWATCH_EDGE_TOKEN = "<jeton créé par l’Admin>"
+$env:NETWATCH_EDGE_EQUIPMENT_ID = "1"
+python edge_agent.py
+```
+
+Le HTTP non chiffré est accepté uniquement sur la machine locale; utilisez HTTPS
+pour un serveur distant. SNMPv3 et les webhooks ne sont pas encore implémentés.
 
 ## Données locales et sécurité
 

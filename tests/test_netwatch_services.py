@@ -649,22 +649,31 @@ class MultiTenantTests(unittest.TestCase):
                     ).status_code,
                     401,
                 )
+                echantillon_api = {
+                    "equipement_id": equipements_topologie[0]["id"],
+                    "sample_id": "00000000-0000-4000-8000-000000000001",
+                    "collecte_le": "2026-01-01T10:00:00Z",
+                    "metriques": {
+                        "cpu_percent": 45.5,
+                        "memory_percent": 68,
+                        "disk_percent": 75,
+                        "latency_ms": 3.2,
+                    },
+                }
                 response = client.post(
                     "/api/v1/client-test/mesures",
                     headers=autorisation,
-                    json={
-                        "equipement_id": equipements_topologie[0]["id"],
-                        "collecte_le": "2026-01-01T10:00:00Z",
-                        "metriques": {
-                            "cpu_percent": 45.5,
-                            "memory_percent": 68,
-                            "disk_percent": 75,
-                            "latency_ms": 3.2,
-                        },
-                    },
+                    json=echantillon_api,
                 )
                 self.assertEqual(response.status_code, 201)
                 mesure_id = response.get_json()["id"]
+                reponse_rejouee = client.post(
+                    "/api/v1/client-test/mesures",
+                    headers=autorisation,
+                    json=echantillon_api,
+                )
+                self.assertEqual(reponse_rejouee.status_code, 200)
+                self.assertEqual(reponse_rejouee.get_json()["id"], mesure_id)
                 with app_module.contexte_base_tenant(chemin_tenant):
                     with closing(app_module.connecter_db()) as db:
                         mesure = db.execute(
@@ -684,6 +693,7 @@ class MultiTenantTests(unittest.TestCase):
                     headers=autorisation,
                     json={
                         "equipement_id": equipements_topologie[0]["id"],
+                        "sample_id": "00000000-0000-4000-8000-000000000002",
                         "metriques": {"cpu_percent": 101},
                     },
                 )
@@ -693,6 +703,7 @@ class MultiTenantTests(unittest.TestCase):
                     headers=autorisation,
                     json={
                         "equipement_id": equipements_topologie[0]["id"],
+                        "sample_id": "00000000-0000-4000-8000-000000000003",
                         "collecte_le": 123,
                         "metriques": {"cpu_percent": 50},
                     },
@@ -701,7 +712,7 @@ class MultiTenantTests(unittest.TestCase):
                 with patch.object(
                     app_module,
                     "LIMITE_REQUETES_API_PAR_MINUTE",
-                    4,
+                    5,
                 ):
                     limite = client.get(
                         "/api/v1/client-test/equipements",

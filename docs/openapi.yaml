@@ -73,11 +73,15 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [equipement_id, metriques]
+              required: [equipement_id, sample_id, metriques]
               properties:
                 equipement_id:
                   type: integer
                   minimum: 1
+              sample_id:
+                type: string
+                format: uuid
+                description: Idempotency key; replayed samples return the existing record.
                 collecte_le:
                   type: string
                   format: date-time
@@ -116,6 +120,12 @@ paths:
                     type: integer
                   statut:
                     type: string
+        "200":
+          description: The sample was already accepted.
+          content:
+            application/json:
+              schema:
+                type: object
         "400":
           description: Invalid JSON, timestamp, or metric values.
         "401":

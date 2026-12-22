@@ -972,6 +972,7 @@ def initialiser_db(creer_admin=True, charger_donnees_demo=True):
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 equipement_id INTEGER NOT NULL,
                 api_token_id INTEGER NOT NULL,
+                sample_id TEXT NOT NULL,
                 collecte_le TEXT NOT NULL,
                 recue_le TEXT NOT NULL,
                 cpu_percent REAL,
@@ -981,6 +982,18 @@ def initialiser_db(creer_admin=True, charger_donnees_demo=True):
                 FOREIGN KEY (equipement_id) REFERENCES equipements(id) ON DELETE CASCADE,
                 FOREIGN KEY (api_token_id) REFERENCES api_tokens(id)
             )
+        """)
+        colonnes_mesures = {
+            colonne["name"]
+            for colonne in db.execute(
+                "PRAGMA table_info(mesures_agents)"
+            ).fetchall()
+        }
+        if "sample_id" not in colonnes_mesures:
+            db.execute("ALTER TABLE mesures_agents ADD COLUMN sample_id TEXT")
+        db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_mesures_agents_token_sample
+            ON mesures_agents (api_token_id, sample_id)
         """)
         db.execute("""
             CREATE INDEX IF NOT EXISTS idx_mesures_agents_equipement_date
@@ -4841,17 +4854,23 @@ def api_v1_mesures(tenant_slug):
         return jsonify({"erreur": "Un objet JSON est attendu."}), 400
 
     equipement_id = donnees.get("equipement_id")
+    sample_id = donnees.get("sample_id")
     metriques = donnees.get("metriques")
-    champs_autorises = {"equipement_id", "collecte_le", "metriques"}
+    champs_autorises = {"equipement_id", "sample_id", "collecte_le", "metriques"}
     if (
         set(donnees) - champs_autorises
         or isinstance(equipement_id, bool)
         or not isinstance(equipement_id, int)
+        or not isinstance(sample_id, str)
         or not isinstance(metriques, dict)
         or not metriques
         or set(metriques) - set(METRIQUES_AGENT)
     ):
         return jsonify({"erreur": "Les champs de mesure sont invalides."}), 400
+    try:
+        sample_id = str(uuid.UUID(sample_id))
+    except ValueError:
+        return jsonify({"erreur": "sample_id doit être un identifiant UUID."}), 400
 
     valeurs = {}
     for nom, valeur in metriques.items():
@@ -4887,17 +4906,31 @@ def api_v1_mesures(tenant_slug):
         ).fetchone()
         if equipement is None:
             return jsonify({"erreur": "Équipement introuvable dans cet espace."}), 404
+        deja_recue = db.execute(
+            """
+            SELECT id FROM mesures_agents
+            WHERE api_token_id = ? AND sample_id = ?
+            """,
+            (jeton["id"], sample_id),
+        ).fetchone()
+        if deja_recue is not None:
+            return jsonify({
+                "id": deja_recue["id"],
+                "statut": "déjà enregistrée",
+            }), 200
         with db:
             curseur = db.execute(
                 """
                 INSERT INTO mesures_agents (
-                    equipement_id, api_token_id, collecte_le, recue_le,
+                    equipement_id, api_token_id, sample_id, collecte_le, recue_le,
                     cpu_percent, memory_percent, disk_percent, latency_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (api_token_id, sample_id) DO NOTHING
                 """,
                 (
                     equipement_id,
                     jeton["id"],
+                    sample_id,
                     collecte.isoformat(timespec="seconds"),
                     datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     valeurs.get("cpu_percent"),
@@ -4906,8 +4939,21 @@ def api_v1_mesures(tenant_slug):
                     valeurs.get("latency_ms"),
                 ),
             )
-            mesure_id = curseur.lastrowid
-    return jsonify({"id": mesure_id, "statut": "enregistrée"}), 201
+            if curseur.rowcount:
+                mesure_id = curseur.lastrowid
+                statut = "enregistrée"
+            else:
+                deja_recue = db.execute(
+                    """
+                    SELECT id FROM mesures_agents
+                    WHERE api_token_id = ? AND sample_id = ?
+                    """,
+                    (jeton["id"], sample_id),
+                ).fetchone()
+                mesure_id = deja_recue["id"]
+                statut = "déjà enregistrée"
+    code = 201 if statut == "enregistrée" else 200
+    return jsonify({"id": mesure_id, "statut": statut}), code
 
 
 def erreurs_equipement(valeurs, types, vlans):
