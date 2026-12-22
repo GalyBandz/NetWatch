@@ -5,6 +5,7 @@ from flask import (
     g,
     has_request_context,
     jsonify,
+    make_response,
     redirect,
     render_template,
     request,
@@ -13,8 +14,11 @@ from flask import (
     url_for,
 )
 import csv
+import hashlib
 import io
+import json
 import logging
+import math
 from contextlib import closing
 from io import BytesIO
 import ipaddress
@@ -22,12 +26,13 @@ import sqlite3
 import subprocess
 import platform
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from xml.sax.saxutils import escape
 import secrets
 import hmac
 import re
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -88,6 +93,13 @@ FENETRE_TENTATIVES_AUTH = timedelta(minutes=15)
 DUREE_BLOCAGE_AUTH = timedelta(minutes=15)
 TYPES_EQUIPEMENTS = ("Routeur", "Switch", "PC", "Serveur", "Autre")
 TYPES_LIAISONS = ("Ethernet", "Fibre", "VPN", "Wi-Fi", "Autre")
+LIMITE_REQUETES_API_PAR_MINUTE = 120
+METRIQUES_AGENT = {
+    "cpu_percent": (0.0, 100.0),
+    "memory_percent": (0.0, 100.0),
+    "disk_percent": (0.0, 100.0),
+    "latency_ms": (0.0, 86_400_000.0),
+}
 VLANS_AUTORISES = (
     "Réseau",
     "VLAN 10",
@@ -656,6 +668,15 @@ def autorise_roles(*roles):
 def charger_contexte_entreprise():
     initialiser_catalogue()
 
+    if request.endpoint in {"api_v1_equipements", "api_v1_mesures"}:
+        tenant_slug = (request.view_args or {}).get("tenant_slug", "")
+        tenant = rechercher_tenant(slug=tenant_slug)
+        if tenant is None or not tenant["actif"]:
+            return jsonify({"erreur": "Espace entreprise introuvable."}), 404
+        g.tenant = tenant
+        g.tenant_db_path = chemin_db_tenant(tenant)
+        return None
+
     if session.get("platform_user_id"):
         with closing(connecter_catalogue()) as catalogue:
             administrateur = catalogue.execute(
@@ -704,6 +725,10 @@ def proteger_formulaires():
     if (
         request.endpoint == "static"
         or request.endpoint == "api_sante"
+        or request.endpoint in {
+            "api_v1_equipements",
+            "api_v1_mesures",
+        }
         or request.path.startswith("/static")
     ):
         return None
@@ -766,6 +791,8 @@ def proteger_formulaires():
         "surveillances_supprimer",
         "ajouter_liaison_topologie",
         "supprimer_liaison_topologie",
+        "gestion_jetons_api",
+        "revoquer_jeton_api",
     }
     roles_technicien = {
         "simuler_panne",
@@ -918,6 +945,46 @@ def initialiser_db(creer_admin=True, charger_donnees_demo=True):
                 FOREIGN KEY (equipement_destination_id)
                     REFERENCES equipements(id) ON DELETE CASCADE
             )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                libelle TEXT NOT NULL,
+                prefixe TEXT NOT NULL UNIQUE,
+                empreinte TEXT NOT NULL UNIQUE,
+                cree_par INTEGER NOT NULL,
+                cree_le TEXT NOT NULL,
+                derniere_utilisation TEXT,
+                revoque_le TEXT,
+                FOREIGN KEY (cree_par) REFERENCES utilisateurs(id)
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS api_rate_limits (
+                token_id INTEGER PRIMARY KEY,
+                fenetre_debut INTEGER NOT NULL,
+                nombre_requetes INTEGER NOT NULL,
+                FOREIGN KEY (token_id) REFERENCES api_tokens(id) ON DELETE CASCADE
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS mesures_agents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                equipement_id INTEGER NOT NULL,
+                api_token_id INTEGER NOT NULL,
+                collecte_le TEXT NOT NULL,
+                recue_le TEXT NOT NULL,
+                cpu_percent REAL,
+                memory_percent REAL,
+                disk_percent REAL,
+                latency_ms REAL,
+                FOREIGN KEY (equipement_id) REFERENCES equipements(id) ON DELETE CASCADE,
+                FOREIGN KEY (api_token_id) REFERENCES api_tokens(id)
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_mesures_agents_equipement_date
+            ON mesures_agents (equipement_id, collecte_le DESC)
         """)
         db.execute("""
             CREATE TABLE IF NOT EXISTS alertes_externes (
@@ -4581,6 +4648,266 @@ def supprimer_liaison_topologie(liaison_id):
     else:
         flash("Liaison introuvable.", "warning")
     return redirect(url_for("topologie"))
+
+
+def lire_jetons_api():
+    with closing(connecter_db()) as db:
+        return db.execute(
+            """
+            SELECT id, libelle, prefixe, cree_le, derniere_utilisation, revoque_le
+            FROM api_tokens
+            ORDER BY id DESC
+            """
+        ).fetchall()
+
+
+@app.route("/integrations/api-tokens", methods=["GET", "POST"])
+def gestion_jetons_api():
+    token_affiche = None
+    if request.method == "POST":
+        libelle = request.form.get("libelle", "").strip()
+        if not libelle or len(libelle) > 100:
+            flash("Le libellé est obligatoire et limité à 100 caractères.", "warning")
+        else:
+            token_affiche = "nwt_" + secrets.token_urlsafe(32)
+            empreinte = hashlib.sha256(token_affiche.encode("utf-8")).hexdigest()
+            with closing(connecter_db()) as db:
+                with db:
+                    db.execute(
+                        """
+                        INSERT INTO api_tokens (
+                            libelle, prefixe, empreinte, cree_par, cree_le
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            libelle,
+                            token_affiche[:14],
+                            empreinte,
+                            session["user_id"],
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        ),
+                    )
+            flash(
+                "Copiez le jeton maintenant; sa valeur complète ne sera plus affichée.",
+                "success",
+            )
+    page = render_template(
+        "api_tokens.html",
+        jetons=lire_jetons_api(),
+        token_affiche=token_affiche,
+        url_api=url_for(
+            "api_v1_equipements",
+            tenant_slug=g.tenant["slug"],
+            _external=False,
+        ),
+    )
+    if token_affiche:
+        response = make_response(page)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return response
+    return page
+
+
+@app.route("/integrations/api-tokens/<int:token_id>/revoquer", methods=["POST"])
+def revoquer_jeton_api(token_id):
+    with closing(connecter_db()) as db:
+        with db:
+            resultat = db.execute(
+                """
+                UPDATE api_tokens SET revoque_le = ?
+                WHERE id = ? AND revoque_le IS NULL
+                """,
+                (
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    token_id,
+                ),
+            )
+    if resultat.rowcount:
+        flash("Jeton API révoqué.", "success")
+    else:
+        flash("Jeton introuvable ou déjà révoqué.", "info")
+    return redirect(url_for("gestion_jetons_api"))
+
+
+def authentifier_jeton_api():
+    authorization = request.headers.get("Authorization", "")
+    if not authorization.startswith("Bearer "):
+        return None, (jsonify({"erreur": "Jeton Bearer requis."}), 401)
+
+    token = authorization[7:].strip()
+    if len(token) < 20 or len(token) > 100:
+        return None, (jsonify({"erreur": "Jeton invalide."}), 401)
+
+    prefixe = token[:14]
+    empreinte = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    maintenant_epoch = int(time.time())
+    fenetre = maintenant_epoch // 60
+    with closing(connecter_db()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        jeton = db.execute(
+            """
+            SELECT id, empreinte FROM api_tokens
+            WHERE prefixe = ? AND revoque_le IS NULL
+            """,
+            (prefixe,),
+        ).fetchone()
+        if jeton is None or not hmac.compare_digest(jeton["empreinte"], empreinte):
+            db.rollback()
+            return None, (jsonify({"erreur": "Jeton invalide ou révoqué."}), 401)
+
+        limite = db.execute(
+            """
+            SELECT fenetre_debut, nombre_requetes
+            FROM api_rate_limits WHERE token_id = ?
+            """,
+            (jeton["id"],),
+        ).fetchone()
+        if (
+            limite is not None
+            and limite["fenetre_debut"] == fenetre
+            and limite["nombre_requetes"] >= LIMITE_REQUETES_API_PAR_MINUTE
+        ):
+            db.rollback()
+            attente = 60 - (maintenant_epoch % 60)
+            return None, (
+                jsonify({"erreur": "Limite de requêtes dépassée."}),
+                429,
+                {"Retry-After": str(attente)},
+            )
+
+        nombre_requetes = (
+            limite["nombre_requetes"] + 1
+            if limite is not None and limite["fenetre_debut"] == fenetre
+            else 1
+        )
+        db.execute(
+            """
+            INSERT INTO api_rate_limits (token_id, fenetre_debut, nombre_requetes)
+            VALUES (?, ?, ?)
+            ON CONFLICT (token_id) DO UPDATE SET
+                fenetre_debut = excluded.fenetre_debut,
+                nombre_requetes = excluded.nombre_requetes
+            """,
+            (jeton["id"], fenetre, nombre_requetes),
+        )
+        db.execute(
+            "UPDATE api_tokens SET derniere_utilisation = ? WHERE id = ?",
+            (
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                jeton["id"],
+            ),
+        )
+        db.commit()
+    return jeton, None
+
+
+@app.route("/api/v1/<tenant_slug>/equipements", methods=["GET"])
+def api_v1_equipements(tenant_slug):
+    jeton, erreur = authentifier_jeton_api()
+    if erreur:
+        return erreur
+    with closing(connecter_db()) as db:
+        equipements = db.execute(
+            """
+            SELECT id, nom, type, ip, vlan, statut, mode,
+                   derniere_verification
+            FROM equipements ORDER BY id
+            """
+        ).fetchall()
+    return jsonify({
+        "tenant": tenant_slug,
+        "equipements": [dict(equipement) for equipement in equipements],
+    })
+
+
+@app.route("/api/v1/<tenant_slug>/mesures", methods=["POST"])
+def api_v1_mesures(tenant_slug):
+    jeton, erreur = authentifier_jeton_api()
+    if erreur:
+        return erreur
+    if request.mimetype != "application/json":
+        return jsonify({"erreur": "Le contenu doit être au format JSON."}), 415
+    if request.content_length is not None and request.content_length > 32 * 1024:
+        return jsonify({"erreur": "La requête dépasse la limite de 32 Ko."}), 413
+    corps = request.get_data(cache=False, as_text=True)
+    if len(corps.encode("utf-8")) > 32 * 1024:
+        return jsonify({"erreur": "La requête dépasse la limite de 32 Ko."}), 413
+    try:
+        donnees = json.loads(corps)
+    except json.JSONDecodeError:
+        return jsonify({"erreur": "Le JSON est invalide."}), 400
+    if not isinstance(donnees, dict):
+        return jsonify({"erreur": "Un objet JSON est attendu."}), 400
+
+    equipement_id = donnees.get("equipement_id")
+    metriques = donnees.get("metriques")
+    champs_autorises = {"equipement_id", "collecte_le", "metriques"}
+    if (
+        set(donnees) - champs_autorises
+        or isinstance(equipement_id, bool)
+        or not isinstance(equipement_id, int)
+        or not isinstance(metriques, dict)
+        or not metriques
+        or set(metriques) - set(METRIQUES_AGENT)
+    ):
+        return jsonify({"erreur": "Les champs de mesure sont invalides."}), 400
+
+    valeurs = {}
+    for nom, valeur in metriques.items():
+        minimum, maximum = METRIQUES_AGENT[nom]
+        if (
+            isinstance(valeur, bool)
+            or not isinstance(valeur, (int, float))
+            or not math.isfinite(float(valeur))
+            or not minimum <= float(valeur) <= maximum
+        ):
+            return jsonify({"erreur": f"La métrique {nom} est invalide."}), 400
+        valeurs[nom] = float(valeur)
+
+    collecte_brute = donnees.get("collecte_le")
+    if "collecte_le" in donnees and not isinstance(collecte_brute, str):
+        return jsonify({"erreur": "La date doit être ISO 8601 avec fuseau horaire."}), 400
+    try:
+        collecte = (
+            datetime.fromisoformat(collecte_brute.replace("Z", "+00:00"))
+            if collecte_brute is not None
+            else datetime.now(timezone.utc)
+        )
+        if collecte.tzinfo is None:
+            raise ValueError
+        collecte = collecte.astimezone(timezone.utc)
+    except ValueError:
+        return jsonify({"erreur": "La date doit être ISO 8601 avec fuseau horaire."}), 400
+
+    with closing(connecter_db()) as db:
+        equipement = db.execute(
+            "SELECT id FROM equipements WHERE id = ?",
+            (equipement_id,),
+        ).fetchone()
+        if equipement is None:
+            return jsonify({"erreur": "Équipement introuvable dans cet espace."}), 404
+        with db:
+            curseur = db.execute(
+                """
+                INSERT INTO mesures_agents (
+                    equipement_id, api_token_id, collecte_le, recue_le,
+                    cpu_percent, memory_percent, disk_percent, latency_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    equipement_id,
+                    jeton["id"],
+                    collecte.isoformat(timespec="seconds"),
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    valeurs.get("cpu_percent"),
+                    valeurs.get("memory_percent"),
+                    valeurs.get("disk_percent"),
+                    valeurs.get("latency_ms"),
+                ),
+            )
+            mesure_id = curseur.lastrowid
+    return jsonify({"id": mesure_id, "statut": "enregistrée"}), 201
 
 
 def erreurs_equipement(valeurs, types, vlans):

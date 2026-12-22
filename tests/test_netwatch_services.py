@@ -612,6 +612,122 @@ class MultiTenantTests(unittest.TestCase):
                             "SELECT COUNT(*) FROM equipement_liaisons"
                         ).fetchone()[0]
                 self.assertEqual(nombre_liaisons, 0)
+                page_jetons = client.get("/integrations/api-tokens")
+                self.assertEqual(page_jetons.status_code, 200)
+                with client.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                response = client.post(
+                    "/integrations/api-tokens",
+                    data={
+                        "csrf_token": csrf,
+                        "libelle": "Agent de test",
+                    },
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                html_jeton = response.get_data(as_text=True)
+                jeton = html_jeton.split(
+                    '<code class="api-token-value">', 1
+                )[1].split("</code>", 1)[0]
+                self.assertTrue(jeton.startswith("nwt_"))
+                self.assertNotIn(
+                    jeton,
+                    client.get("/integrations/api-tokens").get_data(as_text=True),
+                )
+                autorisation = {"Authorization": f"Bearer {jeton}"}
+                response = client.get(
+                    "/api/v1/client-test/equipements",
+                    headers=autorisation,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()["tenant"], "client-test")
+                self.assertEqual(len(response.get_json()["equipements"]), 2)
+                self.assertEqual(
+                    client.get(
+                        "/api/v1/netwatch/equipements",
+                        headers=autorisation,
+                    ).status_code,
+                    401,
+                )
+                response = client.post(
+                    "/api/v1/client-test/mesures",
+                    headers=autorisation,
+                    json={
+                        "equipement_id": equipements_topologie[0]["id"],
+                        "collecte_le": "2026-01-01T10:00:00Z",
+                        "metriques": {
+                            "cpu_percent": 45.5,
+                            "memory_percent": 68,
+                            "disk_percent": 75,
+                            "latency_ms": 3.2,
+                        },
+                    },
+                )
+                self.assertEqual(response.status_code, 201)
+                mesure_id = response.get_json()["id"]
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        mesure = db.execute(
+                            """
+                            SELECT cpu_percent, memory_percent, disk_percent,
+                                   latency_ms
+                            FROM mesures_agents WHERE id = ?
+                            """,
+                            (mesure_id,),
+                        ).fetchone()
+                self.assertEqual(
+                    tuple(mesure),
+                    (45.5, 68.0, 75.0, 3.2),
+                )
+                response = client.post(
+                    "/api/v1/client-test/mesures",
+                    headers=autorisation,
+                    json={
+                        "equipement_id": equipements_topologie[0]["id"],
+                        "metriques": {"cpu_percent": 101},
+                    },
+                )
+                self.assertEqual(response.status_code, 400)
+                response = client.post(
+                    "/api/v1/client-test/mesures",
+                    headers=autorisation,
+                    json={
+                        "equipement_id": equipements_topologie[0]["id"],
+                        "collecte_le": 123,
+                        "metriques": {"cpu_percent": 50},
+                    },
+                )
+                self.assertEqual(response.status_code, 400)
+                with patch.object(
+                    app_module,
+                    "LIMITE_REQUETES_API_PAR_MINUTE",
+                    4,
+                ):
+                    limite = client.get(
+                        "/api/v1/client-test/equipements",
+                        headers=autorisation,
+                    )
+                self.assertEqual(limite.status_code, 429)
+                self.assertIn("Retry-After", limite.headers)
+                with client.session_transaction() as session:
+                    csrf = session["csrf_token"]
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        token_id = db.execute(
+                            "SELECT id FROM api_tokens"
+                        ).fetchone()["id"]
+                response = client.post(
+                    f"/integrations/api-tokens/{token_id}/revoquer",
+                    data={"csrf_token": csrf},
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(
+                    client.get(
+                        "/api/v1/client-test/equipements",
+                        headers=autorisation,
+                    ).status_code,
+                    401,
+                )
                 self.assertEqual(client.get("/securite").status_code, 200)
                 with app_module.contexte_base_tenant(chemin_tenant):
                     with closing(app_module.connecter_db()) as db:
@@ -710,17 +826,23 @@ class MultiTenantTests(unittest.TestCase):
                     content_type="multipart/form-data",
                 )
                 self.assertEqual(response.status_code, 302)
-                response = client.post(
-                    f"/incidents/{incident_id}/pieces-jointes",
-                    data={
-                        "csrf_token": csrf,
-                        "fichier": (
-                            io.BytesIO(b"x" * (8 * 1024 * 1024 + 1)),
-                            "trop-volumineux.txt",
-                        ),
-                    },
-                    content_type="multipart/form-data",
-                )
+                limite_requete = app_module.app.config["MAX_CONTENT_LENGTH"]
+                self.assertEqual(limite_requete, 8 * 1024 * 1024)
+                app_module.app.config["MAX_CONTENT_LENGTH"] = 1024
+                try:
+                    response = client.post(
+                        f"/incidents/{incident_id}/pieces-jointes",
+                        data={
+                            "csrf_token": csrf,
+                            "fichier": (
+                                io.BytesIO(b"x" * 2048),
+                                "trop-volumineux.txt",
+                            ),
+                        },
+                        content_type="multipart/form-data",
+                    )
+                finally:
+                    app_module.app.config["MAX_CONTENT_LENGTH"] = limite_requete
                 self.assertEqual(response.status_code, 302)
                 self.assertTrue(response.headers["Location"].endswith("/incidents"))
                 response = client.post(

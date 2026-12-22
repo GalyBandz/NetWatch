@@ -24,6 +24,7 @@
     {% if session.get('role') == 'Admin' %}
     <a class="nav-link" href="{{ url_for('gestion_utilisateurs') }}">👤 Utilisateurs</a>
     <a class="nav-link" href="{{ url_for('centre_securite') }}">🔐 Sécurité</a>
+    <a class="nav-link" href="{{ url_for('gestion_jetons_api') }}">⚿ API & agents Edge</a>
     {% endif %}
 
     <div class="nav-user">

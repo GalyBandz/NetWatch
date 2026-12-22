@@ -16,6 +16,7 @@ NetWatch est une application locale de supervision réseau construite avec Flask
 - Protection CSRF des opérations de formulaire
 - Rapports PDF, CSV et Excel (XLSX)
 - Carte topologique interactive avec liaisons Ethernet, fibre, VPN ou Wi-Fi configurées par entreprise
+- API Edge avec jetons révocables par entreprise, limitation à 120 requêtes par minute et collecte de métriques hôte
 - Découverte ICMP des réseaux privés RFC1918 autorisés (maximum 256 adresses)
 - Sondes configurables de joignabilité VPN, résolution DNS et expiration TLS
 - Indicateurs de disponibilité sur les contrôles réels et MTTR dans les rapports
@@ -138,6 +139,23 @@ que `NETWATCH_CLIENT_TEST_ALERT_EMAIL_TO`, `NETWATCH_CLIENT_TEST_ALERT_SMS_TO` o
 tirets remplacés par des soulignés). Les identifiants SMTP/Twilio restent des
 identifiants de transport communs; les destinataires ne sont jamais repris d’un autre
 espace.
+
+## API Edge
+
+Un Admin peut créer des jetons dans `/integrations/api-tokens`. Le secret complet
+n’est affiché qu’à la création et seule son empreinte est conservée. Chaque entreprise
+dispose de son espace API :
+
+- `GET /api/v1/<code-entreprise>/equipements` retourne son inventaire.
+- `POST /api/v1/<code-entreprise>/mesures` reçoit des valeurs JSON de CPU, mémoire,
+  disque et latence pour un équipement déjà enregistré. La date de collecte doit
+  être ISO 8601 avec fuseau; le corps est limité à 32 Ko.
+- La spécification OpenAPI est disponible dans [`docs/openapi.yaml`](./docs/openapi.yaml).
+
+Les appels exigent `Authorization: Bearer <jeton>` et sont limités à 120 requêtes
+par minute et par jeton. Révoquez tout jeton d’agent perdu ou remplacé. L’agent
+Edge autonome, son tampon hors-ligne, SNMPv3 et les webhooks ne sont pas encore
+implémentés.
 
 ## Données locales et sécurité
 

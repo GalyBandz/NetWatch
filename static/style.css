@@ -2955,3 +2955,52 @@ textarea:focus-visible {
     padding: 0 23px 20px;
     color: var(--muted);
 }
+
+.api-token-form {
+    display: flex;
+    align-items: end;
+    flex-wrap: wrap;
+    gap: 14px;
+    padding: 0 23px 23px;
+}
+
+.api-token-form .field {
+    flex: 1 1 320px;
+}
+
+.api-token-form label {
+    display: block;
+    margin-bottom: 7px;
+    font-weight: 600;
+}
+
+.api-token-form input {
+    width: 100%;
+    min-height: 42px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #fff;
+    font: inherit;
+}
+
+.api-token-once {
+    border-color: #15945d;
+}
+
+.api-token-value {
+    display: block;
+    margin: 0 23px 23px;
+    padding: 14px;
+    border-radius: 8px;
+    background: #f0fdf4;
+    color: #14532d;
+    font-size: 15px;
+    overflow-wrap: anywhere;
+    user-select: all;
+}
+
+.api-token-help {
+    padding: 0 23px 18px;
+    overflow-wrap: anywhere;
+}

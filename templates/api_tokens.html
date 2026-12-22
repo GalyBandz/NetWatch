@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>API Edge | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('topologie') }}">⌘ Topologie</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link active" href="{{ url_for('gestion_jetons_api') }}">⚿ API & agents Edge</a>
+    <a class="nav-link" href="{{ url_for('centre_securite') }}">🔐 Sécurité</a>
+    <div class="nav-user">
+        <span>{{ session.get('nom_complet') or session.get('nom_utilisateur') }}</span>
+        <small>{{ session.get('role') }}</small>
+    </div>
+    <form method="POST" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="nav-link nav-logout" type="submit">↩ Déconnexion</button>
+    </form>
+    <div class="side-bottom">
+        {{ entreprise_courante["nom"] if entreprise_courante else "NetWatch" }}
+    </div>
+</aside>
+<main class="main">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <div class="flash-container">
+                {% for categorie, message in messages %}
+                    <div class="flash-message {{ categorie }}">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    {% endwith %}
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">INTÉGRATIONS / EDGE</p>
+            <h1>Jetons d’accès API</h1>
+            <p class="subtitle">Créez un jeton distinct par agent et révoquez-le dès qu’il n’est plus utilisé.</p>
+        </div>
+        <div class="mode-badge">Limite : 120 requêtes / minute / jeton</div>
+    </header>
+
+    {% if token_affiche %}
+    <section class="panel api-token-once" aria-live="polite">
+        <div class="panel-heading">
+            <div>
+                <h2>Jeton affiché une seule fois</h2>
+                <p>Copiez-le maintenant et stockez-le dans le gestionnaire de secrets de votre agent.</p>
+            </div>
+        </div>
+        <code class="api-token-value">{{ token_affiche }}</code>
+    </section>
+    {% endif %}
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Créer un jeton agent</h2>
+                <p>La clé n’est conservée que sous forme d’empreinte SHA-256 dans la base de cette entreprise.</p>
+            </div>
+        </div>
+        <form method="POST" action="{{ url_for('gestion_jetons_api') }}"
+              class="api-token-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="field">
+                <label for="libelle">Nom de l’agent ou de l’intégration</label>
+                <input id="libelle" name="libelle" maxlength="100" required
+                       placeholder="Ex. Agent du serveur principal">
+            </div>
+            <button type="submit" class="btn-success">Créer le jeton</button>
+        </form>
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Accès Edge</h2>
+                <p>Base de l’API de cet espace : <code>{{ url_api.rsplit('/', 1)[0] }}</code></p>
+            </div>
+        </div>
+        <div class="api-token-help">
+            <p><code>GET {{ url_api }}</code> retourne l’inventaire autorisé.</p>
+            <p><code>POST {{ url_api.rsplit('/', 1)[0] }}/mesures</code> reçoit des métriques pour un équipement existant.</p>
+            <p>Utilisez l’en-tête <code>Authorization: Bearer &lt;jeton&gt;</code>. Les mesures acceptées sont
+                <code>cpu_percent</code>, <code>memory_percent</code>,
+                <code>disk_percent</code> et <code>latency_ms</code>.</p>
+            <p>Les données, jetons et quotas restent isolés dans la base de l’entreprise.</p>
+        </div>
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Jetons enregistrés</h2>
+                <p>Seul le préfixe est affiché après la création.</p>
+            </div>
+        </div>
+        {% if jetons %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr><th>Libellé</th><th>Préfixe</th><th>Créé le</th>
+                        <th>Dernière utilisation</th><th>État</th><th>Action</th></tr>
+                </thead>
+                <tbody>
+                    {% for jeton in jetons %}
+                    <tr>
+                        <td>{{ jeton['libelle'] }}</td>
+                        <td><code>{{ jeton['prefixe'] }}…</code></td>
+                        <td>{{ jeton['cree_le'] }}</td>
+                        <td>{{ jeton['derniere_utilisation'] or "Jamais" }}</td>
+                        <td>{{ "Révoqué" if jeton['revoque_le'] else "Actif" }}</td>
+                        <td>
+                            {% if not jeton['revoque_le'] %}
+                            <form method="POST"
+                                  action="{{ url_for('revoquer_jeton_api',
+                                                     token_id=jeton['id']) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn-danger" type="submit">Révoquer</button>
+                            </form>
+                            {% else %}—{% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty"><p>Aucun jeton d’API créé.</p></div>
+        {% endif %}
+    </section>
+</main>
+</body>
+</html>
