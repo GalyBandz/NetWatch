@@ -2911,6 +2911,18 @@ textarea:focus-visible {
     stroke-width: 3;
 }
 
+.topology-edge[data-status="up"] line {
+    stroke: #15945d;
+}
+
+.topology-edge[data-status="warning"] line {
+    stroke: #d98617;
+}
+
+.topology-edge[data-status="down"] line {
+    stroke: #d63b4a;
+}
+
 .topology-edge text {
     fill: #334155;
     font-size: 11px;
@@ -3003,4 +3015,14 @@ textarea:focus-visible {
 .api-token-help {
     padding: 0 23px 18px;
     overflow-wrap: anywhere;
+}
+
+.forecast-notice {
+    padding: 18px 22px;
+}
+
+.forecast-notice p {
+    margin: 0;
+    color: var(--muted);
+    line-height: 1.6;
 }

@@ -1,10 +1,11 @@
 import gc
 import io
+import json
 import os
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ import app as app_module
 import moteur_supervision
 from alertes_externes import destinataires_configures
 from netwatch_services import decouvrir_hotes, valider_plage_privee
+from prediction import prevoir_saturation
 from reporting import calculer_indicateurs, creer_rapport_excel
 from sondes_hybrides import sonder_service, valider_sonde
 
@@ -33,6 +35,30 @@ class NetworkDiscoveryTests(unittest.TestCase):
 
 
 class ReportingTests(unittest.TestCase):
+    def test_saturation_forecast_requires_a_recent_week_of_reliable_data(self):
+        maintenant = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+        echantillons = []
+        for jour in range(8):
+            echantillons.append({
+                "collecte_le": (
+                    maintenant - timedelta(days=7 - jour)
+                ).isoformat(),
+                "disk_percent": 80 + jour * 2,
+                "cpu_percent": 40,
+            })
+
+        previsions = prevoir_saturation(echantillons, maintenant)
+
+        self.assertEqual(len(previsions), 1)
+        self.assertEqual(previsions[0]["metrique"], "disk_percent")
+        self.assertAlmostEqual(previsions[0]["heures_estimees"], 12.0, places=1)
+        self.assertAlmostEqual(previsions[0]["qualite_tendance"], 1.0, places=3)
+        self.assertEqual(prevoir_saturation(echantillons[:6], maintenant), [])
+        echantillons[-1]["collecte_le"] = (
+            maintenant - timedelta(days=2)
+        ).isoformat()
+        self.assertEqual(prevoir_saturation(echantillons, maintenant), [])
+
     def test_excel_report_contains_summary_and_neutralizes_formula_cells(self):
         donnee = {
             "disponibilite": 75.0,
@@ -541,8 +567,107 @@ class MultiTenantTests(unittest.TestCase):
                     "Équipement historique",
                     page.get_data(as_text=True),
                 )
+                class ReponseTelegram:
+                    status = 200
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_):
+                        return False
+
+                    def read(self):
+                        return b'{"ok":true}'
+
+                configuration_telegram = {
+                    "NETWATCH_CLIENT_TEST_TELEGRAM_BOT_TOKEN": "bot-secret-test",
+                    "NETWATCH_CLIENT_TEST_TELEGRAM_WEBHOOK_SECRET": "webhook-secret-test",
+                    "NETWATCH_CLIENT_TEST_TELEGRAM_ALLOWED_CHAT_IDS": "12345",
+                    "NETWATCH_CLIENT_TEST_TELEGRAM_ALLOWED_USER_IDS": "321",
+                }
+                entete_telegram = {
+                    "X-Telegram-Bot-Api-Secret-Token": "webhook-secret-test",
+                }
+                message_telegram = {
+                    "message": {
+                        "chat": {"id": 12345},
+                        "from": {"id": 321},
+                        "text": "/statut",
+                    }
+                }
+                with patch.dict(os.environ, configuration_telegram, clear=False):
+                    response = client.post(
+                        "/webhooks/telegram/client-test",
+                        json=message_telegram,
+                        headers={
+                            "X-Telegram-Bot-Api-Secret-Token": "invalid",
+                        },
+                    )
+                    self.assertEqual(response.status_code, 403)
+                    response = client.post(
+                        "/webhooks/telegram/client-test",
+                        json={
+                            "message": {
+                                "chat": {"id": 99999},
+                                "from": {"id": 321},
+                                "text": "/statut",
+                            }
+                        },
+                        headers=entete_telegram,
+                    )
+                    self.assertEqual(response.status_code, 403)
+                    response = client.post(
+                        "/webhooks/telegram/client-test",
+                        json={
+                            "message": {
+                                "chat": {"id": 12345},
+                                "from": {"id": 99999},
+                                "text": "/statut",
+                            }
+                        },
+                        headers=entete_telegram,
+                    )
+                    self.assertEqual(response.status_code, 403)
+                    with patch.object(
+                        app_module.urllib.request,
+                        "urlopen",
+                        return_value=ReponseTelegram(),
+                    ) as envoyer_telegram:
+                        response = client.post(
+                            "/webhooks/telegram/client-test",
+                            json=message_telegram,
+                            headers=entete_telegram,
+                        )
+                    self.assertEqual(response.status_code, 200)
+                    message_envoye = json.loads(
+                        envoyer_telegram.call_args.args[0].data
+                    )["text"]
+                    self.assertIn("Équipements : 0", message_envoye)
+                    self.assertIn("Incidents ouverts : 0", message_envoye)
+                    with patch.object(
+                        app_module.urllib.request,
+                        "urlopen",
+                        return_value=ReponseTelegram(),
+                    ) as envoyer_telegram:
+                        response = client.post(
+                            "/webhooks/telegram/client-test",
+                            json={
+                                "message": {
+                                    "chat": {"id": 12345},
+                                    "from": {"id": 321},
+                                    "text": "/redemarrer serveur-compta",
+                                }
+                            },
+                            headers=entete_telegram,
+                        )
+                    self.assertEqual(response.status_code, 200)
+                    reponse_commande = json.loads(
+                        envoyer_telegram.call_args.args[0].data
+                    )["text"]
+                    self.assertIn("aucune action distante", reponse_commande)
                 page_topologie = client.get("/topologie")
                 self.assertEqual(page_topologie.status_code, 200)
+                self.assertEqual(client.get("/previsions").status_code, 200)
                 with app_module.contexte_base_tenant(chemin_tenant):
                     with closing(app_module.connecter_db()) as db:
                         with db:
@@ -565,8 +690,8 @@ class MultiTenantTests(unittest.TestCase):
                     csrf = session["csrf_token"]
                 liaison_formulaire = {
                     "csrf_token": csrf,
-                    "source_id": str(equipements_topologie[0]["id"]),
-                    "destination_id": str(equipements_topologie[1]["id"]),
+                    "parent_id": str(equipements_topologie[0]["id"]),
+                    "child_id": str(equipements_topologie[1]["id"]),
                     "type_liaison": "Ethernet",
                     "etiquette": "Lien principal",
                     "capacite": "1 Gbit/s",
@@ -581,11 +706,46 @@ class MultiTenantTests(unittest.TestCase):
                 self.assertIn("<svg", contenu_topologie)
                 self.assertIn("<line", contenu_topologie)
                 self.assertIn("Lien principal", contenu_topologie)
+                etat_topologie = client.get("/topologie/etat")
+                self.assertEqual(etat_topologie.status_code, 200)
+                self.assertEqual(
+                    etat_topologie.get_json()["liaisons"][0]["status"],
+                    "up",
+                )
                 with app_module.contexte_base_tenant(chemin_tenant):
                     with closing(app_module.connecter_db()) as db:
                         liaison_id = db.execute(
                             "SELECT id FROM equipement_liaisons"
                         ).fetchone()["id"]
+                        with db:
+                            api_token_id = db.execute(
+                                """
+                                INSERT INTO api_tokens (
+                                    libelle, prefixe, empreinte, cree_par, cree_le
+                                ) VALUES (
+                                    'Test topologie', 'nwt_topology',
+                                    'empreinte-test-topologie', 1,
+                                    '2026-12-22 09:00:00'
+                                )
+                                """
+                            ).lastrowid
+                            db.execute(
+                                """
+                                INSERT INTO mesures_agents (
+                                    equipement_id, api_token_id, sample_id,
+                                    collecte_le, recue_le, latency_ms
+                                ) VALUES (?, ?, ?, '2026-12-22T09:00:00+00:00',
+                                          '2026-12-22T09:00:00+00:00', 250)
+                                """,
+                                (
+                                    equipements_topologie[0]["id"],
+                                    api_token_id,
+                                    "00000000-0000-4000-8000-000000000099",
+                                ),
+                            )
+                etat_topologie = client.get("/topologie/etat").get_json()
+                self.assertEqual(etat_topologie["liaisons"][0]["status"], "warning")
+                self.assertEqual(etat_topologie["liaisons"][0]["latency_ms"], 250.0)
                 with app_module.contexte_base_tenant(chemin_legacy):
                     with closing(app_module.connecter_db()) as db:
                         liaisons_autre_entreprise = db.execute(
@@ -601,6 +761,76 @@ class MultiTenantTests(unittest.TestCase):
                     "Une liaison existe déjà",
                     response.get_data(as_text=True),
                 )
+                liaison_cyclique = {
+                    **liaison_formulaire,
+                    "parent_id": str(equipements_topologie[1]["id"]),
+                    "child_id": str(equipements_topologie[0]["id"]),
+                }
+                response = client.post(
+                    "/topologie/liaisons",
+                    data=liaison_cyclique,
+                    follow_redirects=True,
+                )
+                self.assertIn(
+                    "créerait une boucle",
+                    response.get_data(as_text=True),
+                )
+                with patch.dict(
+                    os.environ,
+                    {"NETWATCH_ALERT_EMAIL_TO": "ops@example.com"},
+                    clear=False,
+                ):
+                    with app_module.contexte_base_tenant(chemin_tenant):
+                        app_module.traiter_changement_etat(
+                            equipements_topologie[0]["id"],
+                            "En panne",
+                            "routeur hors ligne",
+                        )
+                        etat_topologie = client.get("/topologie/etat").get_json()
+                        self.assertEqual(
+                            etat_topologie["liaisons"][0]["status"],
+                            "down",
+                        )
+                        app_module.traiter_changement_etat(
+                            equipements_topologie[1]["id"],
+                            "En panne",
+                            "switch en aval hors ligne",
+                        )
+                        app_module.traiter_changement_etat(
+                            equipements_topologie[1]["id"],
+                            "Disponible",
+                            "switch rétabli",
+                        )
+                        app_module.traiter_changement_etat(
+                            equipements_topologie[0]["id"],
+                            "Disponible",
+                            "routeur rétabli",
+                        )
+                with app_module.contexte_base_tenant(chemin_tenant):
+                    with closing(app_module.connecter_db()) as db:
+                        alerte_racine = db.execute(
+                            """
+                            SELECT COUNT(*) FROM alertes_externes
+                            WHERE titre = 'Panne racine détectée'
+                              AND message LIKE '%Routeur A%'
+                            """
+                        ).fetchone()[0]
+                        alerte_aval = db.execute(
+                            """
+                            SELECT COUNT(*) FROM alertes_externes
+                            WHERE titre = 'Panne détectée'
+                              AND message LIKE '%Switch A%'
+                            """
+                        ).fetchone()[0]
+                        activite_corrigee = db.execute(
+                            """
+                            SELECT COUNT(*) FROM journal_activites
+                            WHERE message = 'Alerte aval corrélée'
+                            """
+                        ).fetchone()[0]
+                self.assertEqual(alerte_racine, 1)
+                self.assertEqual(alerte_aval, 0)
+                self.assertEqual(activite_corrigee, 1)
                 response = client.post(
                     f"/topologie/liaisons/{liaison_id}/supprimer",
                     data={"csrf_token": csrf},
@@ -725,7 +955,7 @@ class MultiTenantTests(unittest.TestCase):
                 with app_module.contexte_base_tenant(chemin_tenant):
                     with closing(app_module.connecter_db()) as db:
                         token_id = db.execute(
-                            "SELECT id FROM api_tokens"
+                            "SELECT id FROM api_tokens WHERE libelle = 'Agent de test'"
                         ).fetchone()["id"]
                 response = client.post(
                     f"/integrations/api-tokens/{token_id}/revoquer",

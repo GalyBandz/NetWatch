@@ -64,8 +64,8 @@
               class="topology-link-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="field">
-                <label for="source_id">Équipement de départ</label>
-                <select id="source_id" name="source_id" required>
+                <label for="parent_id">Équipement amont</label>
+                <select id="parent_id" name="parent_id" required>
                     {% for equipement in options_equipements %}
                     <option value="{{ equipement['id'] }}">
                         {{ equipement['nom'] }} · {{ equipement['ip'] }}
@@ -74,8 +74,8 @@
                 </select>
             </div>
             <div class="field">
-                <label for="destination_id">Équipement d’arrivée</label>
-                <select id="destination_id" name="destination_id" required>
+                <label for="child_id">Équipement aval</label>
+                <select id="child_id" name="child_id" required>
                     {% for equipement in options_equipements %}
                     <option value="{{ equipement['id'] }}"
                             {% if loop.index == 2 %}selected{% endif %}>
@@ -114,19 +114,33 @@
         <div class="panel-heading">
             <div>
                 <h2>Carte interactive</h2>
-                <p>Les couleurs reflètent l’état connu des équipements; la carte n’infère pas les liens automatiquement.</p>
+                <p>État actualisé toutes les 15 secondes à partir de la supervision et des métriques Edge; la carte affiche uniquement les relations déclarées.</p>
+                <p id="topology-live-state" role="status" aria-live="polite">
+                    Actualisation des états…
+                </p>
             </div>
         </div>
         {% if equipements %}
         <div class="topology-canvas">
             <svg class="topology-map" viewBox="0 0 {{ largeur }} {{ hauteur }}"
                  role="img" aria-label="Carte interactive des équipements et de leurs liaisons">
+                <defs>
+                    <marker id="topology-arrow" viewBox="0 0 10 10"
+                            refX="8" refY="5" markerWidth="7" markerHeight="7"
+                            orient="auto-start-reverse">
+                        <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"></path>
+                    </marker>
+                </defs>
                 {% for liaison in liaisons %}
-                <g class="topology-edge">
+                <g class="topology-edge" data-link-id="{{ liaison['id'] }}"
+                   data-parent-id="{{ liaison['parent_id'] or liaison['equipement_source_id'] }}"
+                   data-child-id="{{ liaison['child_id'] or liaison['equipement_destination_id'] }}">
                     <line x1="{{ liaison['x1'] }}" y1="{{ liaison['y1'] }}"
-                          x2="{{ liaison['x2'] }}" y2="{{ liaison['y2'] }}">
+                          x2="{{ liaison['x2'] }}" y2="{{ liaison['y2'] }}"
+                          marker-end="url(#topology-arrow)">
                         <title>
-                            {{ liaison['source_nom'] }} — {{ liaison['destination_nom'] }} ·
+                            {{ liaison['parent_nom'] or liaison['source_nom'] }} →
+                            {{ liaison['child_nom'] or liaison['destination_nom'] }} ·
                             {{ liaison['type_liaison'] }}
                             {% if liaison['capacite'] %} · {{ liaison['capacite'] }}{% endif %}
                         </title>
@@ -139,7 +153,8 @@
                 {% endfor %}
                 {% for equipement in equipements %}
                 <a href="{{ url_for('detail_equipement', equipement_id=equipement['id']) }}">
-                    <g class="topology-node {{ 'down' if equipement['statut'] == 'En panne' else 'up' }}">
+                    <g class="topology-node {{ 'down' if equipement['statut'] == 'En panne' else 'up' }}"
+                       data-equipment-id="{{ equipement['id'] }}">
                         <title>
                             {{ equipement['nom'] }} · {{ equipement['ip'] }} ·
                             {{ equipement['statut'] }}
@@ -184,8 +199,8 @@
                 <tbody>
                     {% for liaison in liaisons %}
                     <tr>
-                        <td>{{ liaison['source_nom'] }}</td>
-                        <td>{{ liaison['destination_nom'] }}</td>
+                        <td>{{ liaison['parent_nom'] or liaison['source_nom'] }}</td>
+                        <td>{{ liaison['child_nom'] or liaison['destination_nom'] }}</td>
                         <td>{{ liaison['type_liaison'] }}</td>
                         <td>{{ liaison['etiquette'] or "—" }}</td>
                         <td>{{ liaison['capacite'] or "—" }}</td>
@@ -209,5 +224,53 @@
         {% endif %}
     </section>
 </main>
+<script>
+(() => {
+    const url = {{ url_for('topologie_etat')|tojson }};
+    const indicateur = document.getElementById("topology-live-state");
+    const actualiser = async () => {
+        try {
+            const response = await fetch(url, {headers: {"Accept": "application/json"}});
+            if (!response.ok) {
+                if (indicateur) indicateur.textContent = "États momentanément indisponibles.";
+                return;
+            }
+            const etat = await response.json();
+            etat.equipements.forEach(equipement => {
+                const noeud = document.querySelector(
+                    `.topology-node[data-equipment-id="${equipement.id}"]`
+                );
+                if (!noeud) return;
+                noeud.classList.toggle("down", equipement.statut === "En panne");
+                noeud.classList.toggle("up", equipement.statut !== "En panne");
+                const titre = noeud.querySelector("title");
+                if (titre) {
+                    titre.textContent = `${equipement.nom} · ${equipement.statut}`;
+                }
+            });
+            etat.liaisons.forEach(liaison => {
+                const lien = document.querySelector(
+                    `.topology-edge[data-link-id="${liaison.id}"]`
+                );
+                if (!lien) return;
+                lien.dataset.status = liaison.status;
+                const titre = lien.querySelector("title");
+                const latence = liaison.latency_ms === null
+                    ? "latence non mesurée"
+                    : `${liaison.latency_ms} ms`;
+                if (titre) titre.textContent = `${liaison.status} · ${latence}`;
+            });
+            if (indicateur) {
+                indicateur.textContent =
+                    `États actualisés · avertissement latence à ${etat.seuil_latence_elevee_ms} ms`;
+            }
+        } catch {
+            if (indicateur) indicateur.textContent = "Actualisation indisponible; réessayez dans 15 secondes.";
+        }
+    };
+    actualiser();
+    window.setInterval(actualiser, 15000);
+})();
+</script>
 </body>
 </html>

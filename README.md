@@ -16,7 +16,11 @@ NetWatch est une application locale de supervision réseau construite avec Flask
 - Protection CSRF des opérations de formulaire
 - Rapports PDF, CSV et Excel (XLSX)
 - Carte topologique interactive avec liaisons Ethernet, fibre, VPN ou Wi-Fi configurées par entreprise
+- Carte actualisée toutes les 15 secondes avec état des liens, latence et corrélation des pannes aval
+- Corrélation des alertes aval à partir de la hiérarchie amont/aval déclarée dans la topologie
 - API Edge avec jetons révocables, limitation par jeton, mesures hôte et tampon local hors-ligne
+- Prévisions de saturation par tendance linéaire sur sept jours de métriques Edge; les résultats restent indicatifs
+- ChatOps Telegram en lecture seule pour le statut des équipements
 - Découverte ICMP des réseaux privés RFC1918 autorisés (maximum 256 adresses)
 - Sondes configurables de joignabilité VPN, résolution DNS et expiration TLS
 - Indicateurs de disponibilité sur les contrôles réels et MTTR dans les rapports
@@ -48,6 +52,19 @@ Le Super Admin dispose du journal central à `/plateforme/securite`; celui-ci co
 notamment les tentatives visant des codes entreprise inexistants. Les tentatives sont
 limitées par identifiant et adresse IP : cinq échecs sur une période de 15 minutes
 entraînent un blocage de 15 minutes.
+
+Dans **Topologie**, l’Admin indique explicitement l’équipement amont et l’équipement
+aval. Les boucles hiérarchiques sont refusées. Une panne amont envoie une alerte
+racine avec le nombre d’équipements configurés en aval; les alertes externes de ces
+équipements sont corrélées tant que la panne amont persiste. La carte actualise les
+états toutes les 15 secondes; une latence moyenne Edge de 200 ms ou plus est signalée
+en orange. Les liens ne sont pas découverts automatiquement.
+
+La page `/previsions` calcule une projection linéaire indicative de la saturation
+CPU, mémoire et disque. Elle requiert au moins huit mesures sur sept jours et une
+mesure récente; les tendances irrégulières sont ignorées. Ce calcul statistique
+explicable n’est pas un modèle AIOps entraîné, et la détection d’anomalies de trafic
+n’est pas encore disponible.
 
 Cette étape ajoute l’isolation SQLite et l’administration des espaces; elle ne rend
 pas encore NetWatch prêt pour une exploitation SaaS publique. La base catalogue,
@@ -171,7 +188,31 @@ python edge_agent.py
 ```
 
 Le HTTP non chiffré est accepté uniquement sur la machine locale; utilisez HTTPS
-pour un serveur distant. SNMPv3 et les webhooks ne sont pas encore implémentés.
+pour un serveur distant. L’agent tamponne actuellement ses métriques d’hôte; la
+collecte locale des événements de panne pendant une coupure, SNMPv3 et les webhooks
+de livraison d’événements API ne sont pas encore implémentés.
+
+### ChatOps Telegram en lecture seule
+
+Le webhook `/webhooks/telegram/<code-entreprise>` accepte les commandes `/statut`
+et `/aide` uniquement. Il vérifie le secret webhook Telegram et l’identifiant de
+conversation autorisé avant de répondre. Configurez par variables d’environnement :
+
+- Espace `netwatch` : `NETWATCH_TELEGRAM_BOT_TOKEN`,
+  `NETWATCH_TELEGRAM_WEBHOOK_SECRET`, `NETWATCH_TELEGRAM_ALLOWED_CHAT_IDS` et
+  `NETWATCH_TELEGRAM_ALLOWED_USER_IDS`.
+- Autre espace : `NETWATCH_<CODE>_TELEGRAM_BOT_TOKEN`,
+  `NETWATCH_<CODE>_TELEGRAM_WEBHOOK_SECRET` et
+  `NETWATCH_<CODE>_TELEGRAM_ALLOWED_CHAT_IDS`,
+  `NETWATCH_<CODE>_TELEGRAM_ALLOWED_USER_IDS` (code en majuscules, tirets remplacés
+  par des soulignés).
+
+Les deux listes d’identifiants numériques sont des valeurs séparées par des virgules.
+Déclarez l’URL du webhook auprès de Telegram sur une adresse HTTPS. Les commandes
+de modification du réseau, WhatsApp et les rapports hebdomadaires programmés ne
+sont pas activés. L’exécution de scripts de remédiation distants n’est pas activée :
+elle attend un catalogue d’actions strictement autorisées et une approbation
+explicite par action; aucun script fourni par l’utilisateur n’est exécuté.
 
 ## Données locales et sécurité
 

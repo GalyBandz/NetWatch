@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Prévisions | NetWatch</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<aside class="sidebar">
+    <div class="brand">Net<span>Watch</span></div>
+    <p class="side-label">MENU PRINCIPAL</p>
+    <a class="nav-link" href="{{ url_for('accueil') }}">▦ Tableau de bord</a>
+    <a class="nav-link" href="{{ url_for('gestion_equipements') }}">▤ Équipements</a>
+    <a class="nav-link" href="{{ url_for('topologie') }}">⌘ Topologie</a>
+    <a class="nav-link active" href="{{ url_for('previsions') }}">◷ Prévisions</a>
+    <a class="nav-link" href="{{ url_for('gestion_incidents') }}">♧ Incidents & alertes</a>
+    <a class="nav-link" href="{{ url_for('rapports') }}">▥ Rapports</a>
+    <a class="nav-link" href="{{ url_for('liste_interventions') }}">🔧 Interventions</a>
+    <a class="nav-link" href="{{ url_for('gestion_maintenances') }}">🗓 Maintenances</a>
+    {% if session.get('role') == 'Admin' %}
+    <a class="nav-link" href="{{ url_for('centre_securite') }}">🔐 Sécurité</a>
+    {% endif %}
+    <div class="nav-user">
+        <span>{{ session.get('nom_complet') or session.get('nom_utilisateur') }}</span>
+        <small>{{ session.get('role') }}</small>
+    </div>
+    <form method="POST" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="nav-link nav-logout" type="submit">↩ Déconnexion</button>
+    </form>
+    <div class="side-bottom">
+        {{ entreprise_courante["nom"] if entreprise_courante else "NetWatch" }}
+    </div>
+</aside>
+<main class="main">
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">AIOPS / TENDANCES</p>
+            <h1>Prévisions de saturation</h1>
+            <p class="subtitle">Tendance linéaire descriptive sur les métriques Edge des sept derniers jours.</p>
+        </div>
+        <div class="mode-badge">Calculé le {{ date_calcul }}</div>
+    </header>
+
+    <section class="panel forecast-notice">
+        <p>
+            Cette estimation utilise une régression linéaire simple, pas un modèle
+            d’intelligence artificielle entraîné. Une prévision n’apparaît qu’avec
+            au moins huit mesures couvrant sept jours, une tendance suffisamment
+            régulière et une mesure récente. Ce résultat n’est pas une garantie de panne.
+        </p>
+    </section>
+
+    <section class="panel">
+        <div class="panel-heading">
+            <div>
+                <h2>Ressources approchant 95 %</h2>
+                <p>Les prévisions les plus proches apparaissent en premier.</p>
+            </div>
+        </div>
+        {% if previsions %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr><th>Équipement</th><th>Métrique</th><th>Niveau actuel</th>
+                        <th>Seuil</th><th>Temps estimé</th><th>Heure estimée</th>
+                        <th>Qualité de tendance</th></tr>
+                </thead>
+                <tbody>
+                    {% for prevision in previsions %}
+                    <tr>
+                        <td>{{ prevision['equipement'] }}</td>
+                        <td>{{ prevision['metrique'] }}</td>
+                        <td>{{ "%.1f"|format(prevision['valeur_actuelle']) }} %</td>
+                        <td>{{ "%.0f"|format(prevision['seuil']) }} %</td>
+                        <td>{{ prevision['heures_estimees'] }} h</td>
+                        <td>{{ prevision['date_prevue'].strftime("%Y-%m-%d %H:%M UTC") }}</td>
+                        <td>{{ "%.0f"|format(prevision['qualite_tendance'] * 100) }} %</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="incident-empty">
+            <h3>Aucune saturation prévisible avec les données actuelles</h3>
+            <p>
+                L’agent Edge doit transmettre des métriques régulièrement pendant
+                au moins sept jours avant qu’une tendance puisse être évaluée.
+            </p>
+        </div>
+        {% endif %}
+    </section>
+</main>
+</body>
+</html>

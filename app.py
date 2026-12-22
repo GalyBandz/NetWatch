@@ -33,6 +33,8 @@ import hmac
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -44,6 +46,7 @@ from werkzeug.utils import secure_filename
 from alertes_externes import destinataires_configures
 from netwatch_services import decouvrir_hotes, valider_plage_privee
 from reporting import calculer_indicateurs, creer_rapport_excel
+from prediction import prevoir_saturation
 from sondes_hybrides import TYPES_SONDES, sonder_service, valider_sonde
 
 from reportlab.lib import colors
@@ -668,7 +671,11 @@ def autorise_roles(*roles):
 def charger_contexte_entreprise():
     initialiser_catalogue()
 
-    if request.endpoint in {"api_v1_equipements", "api_v1_mesures"}:
+    if request.endpoint in {
+        "api_v1_equipements",
+        "api_v1_mesures",
+        "webhook_telegram",
+    }:
         tenant_slug = (request.view_args or {}).get("tenant_slug", "")
         tenant = rechercher_tenant(slug=tenant_slug)
         if tenant is None or not tenant["actif"]:
@@ -728,6 +735,7 @@ def proteger_formulaires():
         or request.endpoint in {
             "api_v1_equipements",
             "api_v1_mesures",
+            "webhook_telegram",
         }
         or request.path.startswith("/static")
     ):
@@ -937,6 +945,8 @@ def initialiser_db(creer_admin=True, charger_donnees_demo=True):
                 type_liaison TEXT NOT NULL,
                 etiquette TEXT NOT NULL DEFAULT '',
                 capacite TEXT NOT NULL DEFAULT '',
+                parent_id INTEGER,
+                child_id INTEGER,
                 cree_le TEXT NOT NULL,
                 CHECK (equipement_source_id < equipement_destination_id),
                 UNIQUE (equipement_source_id, equipement_destination_id),
@@ -945,6 +955,21 @@ def initialiser_db(creer_admin=True, charger_donnees_demo=True):
                 FOREIGN KEY (equipement_destination_id)
                     REFERENCES equipements(id) ON DELETE CASCADE
             )
+        """)
+        colonnes_liaisons = {
+            colonne["name"]
+            for colonne in db.execute(
+                "PRAGMA table_info(equipement_liaisons)"
+            ).fetchall()
+        }
+        for colonne in ("parent_id", "child_id"):
+            if colonne not in colonnes_liaisons:
+                db.execute(
+                    f"ALTER TABLE equipement_liaisons ADD COLUMN {colonne} INTEGER"
+                )
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_equipement_liaisons_hierarchie
+            ON equipement_liaisons (parent_id, child_id)
         """)
         db.execute("""
             CREATE TABLE IF NOT EXISTS api_tokens (
@@ -1608,6 +1633,62 @@ def traiter_resultat_sonde(service, statut, detail):
                 )
 
 
+def analyser_correlation_panne(db, equipement_id):
+    etats = {
+        ligne["id"]: ligne
+        for ligne in db.execute(
+            "SELECT id, nom, statut FROM equipements"
+        ).fetchall()
+    }
+    if equipement_id not in etats:
+        return None, 0
+
+    parents = {}
+    enfants = {}
+    for liaison in db.execute(
+        """
+        SELECT parent_id, child_id
+        FROM equipement_liaisons
+        WHERE parent_id IS NOT NULL AND child_id IS NOT NULL
+        """
+    ).fetchall():
+        parents.setdefault(liaison["child_id"], set()).add(liaison["parent_id"])
+        enfants.setdefault(liaison["parent_id"], set()).add(liaison["child_id"])
+
+    vus = {equipement_id}
+    frontiere = [equipement_id]
+    while frontiere:
+        enfant = frontiere.pop()
+        for parent_id in parents.get(enfant, ()):
+            if parent_id in vus or parent_id not in etats:
+                continue
+            vus.add(parent_id)
+            frontiere.append(parent_id)
+            if etats[parent_id]["statut"] == STATUT_EN_PANNE:
+                racine_id = parent_id
+                while True:
+                    parents_en_panne = [
+                        parent_id for parent_id in parents.get(racine_id, ())
+                        if parent_id in etats
+                        and etats[parent_id]["statut"] == STATUT_EN_PANNE
+                    ]
+                    if not parents_en_panne:
+                        break
+                    racine_id = min(parents_en_panne)
+                return etats[racine_id], 0
+
+    descendants = set()
+    frontiere = [equipement_id]
+    while frontiere:
+        parent_id = frontiere.pop()
+        for enfant_id in enfants.get(parent_id, ()):
+            if enfant_id in descendants or enfant_id == equipement_id:
+                continue
+            descendants.add(enfant_id)
+            frontiere.append(enfant_id)
+    return None, len(descendants)
+
+
 def traiter_changement_etat(equipement_id, nouvel_etat, detail):
     if nouvel_etat not in ("Disponible", STATUT_EN_PANNE):
         raise ValueError("Le nouvel état de l'équipement n'est pas valide.")
@@ -1671,11 +1752,42 @@ def traiter_changement_etat(equipement_id, nouvel_etat, detail):
                     "Panne détectée automatiquement",
                     db=db
                 )
-                programmer_alertes_externes(
+                racine_en_panne, nombre_en_avals = analyser_correlation_panne(
                     db,
-                    "Panne détectée",
-                    f"{equipement['nom']} ({detail or 'état indisponible'})",
+                    equipement["id"],
                 )
+                if racine_en_panne is not None:
+                    enregistrer_activite(
+                        "supervision",
+                        "Alerte aval corrélée",
+                        (
+                            f"{equipement['nom']} est en panne en aval de "
+                            f"{racine_en_panne['nom']}; aucun SMS individuel envoyé."
+                        ),
+                        source="moteur",
+                        db=db,
+                    )
+                else:
+                    titre_alerte = (
+                        "Panne racine détectée"
+                        if nombre_en_avals
+                        else "Panne détectée"
+                    )
+                    impact_aval = (
+                        f" {nombre_en_avals} équipement(s) configuré(s) en aval "
+                        "peuvent être impactés; leurs alertes individuelles seront "
+                        "corrélées tant que cette panne persiste."
+                        if nombre_en_avals
+                        else ""
+                    )
+                    programmer_alertes_externes(
+                        db,
+                        titre_alerte,
+                        (
+                            f"{equipement['nom']} "
+                            f"({detail or 'état indisponible'}).{impact_aval}"
+                        ),
+                    )
                 creer_notification(
                     equipement["id"],
                     equipement["nom"],
@@ -1871,6 +1983,55 @@ def rapports():
         date_debut=date_debut.strftime("%d/%m/%Y %H:%M"),
         date_fin=maintenant.strftime("%d/%m/%Y %H:%M"),
         **donnees
+    )
+
+
+@app.route("/previsions")
+def previsions():
+    maintenant = datetime.now(timezone.utc)
+    limite = (maintenant - timedelta(days=7)).isoformat(timespec="seconds")
+    limite_superieure = maintenant.isoformat(timespec="seconds")
+    with closing(connecter_db()) as db:
+        echantillons = db.execute(
+            """
+            SELECT e.id AS equipement_id, e.nom AS equipement_nom,
+                   m.collecte_le, m.cpu_percent, m.memory_percent,
+                   m.disk_percent
+            FROM mesures_agents m
+            JOIN equipements e ON e.id = m.equipement_id
+            WHERE m.collecte_le >= ? AND m.collecte_le <= ?
+            ORDER BY e.id, m.collecte_le
+            """,
+            (limite, limite_superieure),
+        ).fetchall()
+
+    par_equipement = {}
+    for echantillon in echantillons:
+        par_equipement.setdefault(
+            echantillon["equipement_id"],
+            {
+                "nom": echantillon["equipement_nom"],
+                "echantillons": [],
+            },
+        )["echantillons"].append(echantillon)
+
+    previsions_calculees = []
+    for equipement in par_equipement.values():
+        for prevision in prevoir_saturation(
+            equipement["echantillons"],
+            maintenant,
+        ):
+            previsions_calculees.append({
+                **prevision,
+                "equipement": equipement["nom"],
+            })
+    previsions_calculees.sort(
+        key=lambda prevision: prevision["heures_estimees"]
+    )
+    return render_template(
+        "previsions.html",
+        previsions=previsions_calculees,
+        date_calcul=maintenant.strftime("%Y-%m-%d %H:%M UTC"),
     )
 
 
@@ -4525,11 +4686,14 @@ def topologie():
         lignes_liaisons = db.execute(
             """
             SELECT l.*, source.nom AS source_nom,
-                   destination.nom AS destination_nom
+                   destination.nom AS destination_nom,
+                   parent.nom AS parent_nom, child.nom AS child_nom
             FROM equipement_liaisons l
             JOIN equipements source ON source.id = l.equipement_source_id
             JOIN equipements destination
               ON destination.id = l.equipement_destination_id
+            LEFT JOIN equipements parent ON parent.id = l.parent_id
+            LEFT JOIN equipements child ON child.id = l.child_id
             ORDER BY l.id
             """
         ).fetchall()
@@ -4554,6 +4718,15 @@ def topologie():
         ]
         liaison["x_etiquette"] = (liaison["x1"] + liaison["x2"]) / 2
         liaison["y_etiquette"] = (liaison["y1"] + liaison["y2"]) / 2 - 8
+        if liaison["parent_id"] is not None and liaison["child_id"] is not None:
+            liaison["x1"], liaison["y1"] = positions[liaison["parent_id"]]
+            liaison["x2"], liaison["y2"] = positions[liaison["child_id"]]
+        liaison["parent_x"], liaison["parent_y"] = positions.get(
+            liaison["parent_id"], (None, None)
+        )
+        liaison["child_x"], liaison["child_y"] = positions.get(
+            liaison["child_id"], (None, None)
+        )
         liaisons.append(liaison)
 
     colonnes = min(5, max(1, len(equipements)))
@@ -4576,11 +4749,79 @@ def topologie():
     )
 
 
+@app.route("/topologie/etat")
+def topologie_etat():
+    with closing(connecter_db()) as db:
+        equipements = db.execute(
+            """
+            SELECT e.id, e.nom, e.statut,
+                   (
+                       SELECT m.latency_ms
+                       FROM mesures_agents m
+                       WHERE m.equipement_id = e.id
+                         AND m.latency_ms IS NOT NULL
+                       ORDER BY m.collecte_le DESC, m.id DESC
+                       LIMIT 1
+                   ) AS latency_ms
+            FROM equipements e
+            ORDER BY e.id
+            """
+        ).fetchall()
+        liaisons = db.execute(
+            """
+            SELECT id,
+                   COALESCE(parent_id, equipement_source_id) AS parent_id,
+                   COALESCE(child_id, equipement_destination_id) AS child_id
+            FROM equipement_liaisons
+            ORDER BY id
+            """
+        ).fetchall()
+
+    etats = {equipement["id"]: equipement for equipement in equipements}
+    resultat_liaisons = []
+    for liaison in liaisons:
+        parent = etats[liaison["parent_id"]]
+        enfant = etats[liaison["child_id"]]
+        latences = [
+            equipement["latency_ms"]
+            for equipement in (parent, enfant)
+            if equipement["latency_ms"] is not None
+        ]
+        latence = round(sum(latences) / len(latences), 2) if latences else None
+        if STATUT_EN_PANNE in (parent["statut"], enfant["statut"]):
+            etat_liaison = "down"
+        elif latence is not None and latence >= 200:
+            etat_liaison = "warning"
+        else:
+            etat_liaison = "up"
+        resultat_liaisons.append({
+            "id": liaison["id"],
+            "parent_id": liaison["parent_id"],
+            "child_id": liaison["child_id"],
+            "status": etat_liaison,
+            "latency_ms": latence,
+        })
+
+    return jsonify({
+        "equipements": [
+            {
+                "id": equipement["id"],
+                "nom": etats[equipement["id"]]["nom"],
+                "statut": equipement["statut"],
+                "latency_ms": equipement["latency_ms"],
+            }
+            for equipement in equipements
+        ],
+        "liaisons": resultat_liaisons,
+        "seuil_latence_elevee_ms": 200,
+    })
+
+
 @app.route("/topologie/liaisons", methods=["POST"])
 def ajouter_liaison_topologie():
     try:
-        source_id = int(request.form.get("source_id", ""))
-        destination_id = int(request.form.get("destination_id", ""))
+        parent_id = int(request.form.get("parent_id", ""))
+        child_id = int(request.form.get("child_id", ""))
     except ValueError:
         flash("Sélectionnez deux équipements valides.", "warning")
         return redirect(url_for("topologie"))
@@ -4588,7 +4829,7 @@ def ajouter_liaison_topologie():
     type_liaison = request.form.get("type_liaison", "").strip()
     etiquette = request.form.get("etiquette", "").strip()
     capacite = request.form.get("capacite", "").strip()
-    if source_id == destination_id or min(source_id, destination_id) < 1:
+    if parent_id == child_id or min(parent_id, child_id) < 1:
         flash("Une liaison doit relier deux équipements différents.", "warning")
         return redirect(url_for("topologie"))
     if type_liaison not in TYPES_LIAISONS:
@@ -4598,7 +4839,7 @@ def ajouter_liaison_topologie():
         flash("Le libellé est limité à 100 caractères et la capacité à 50.", "warning")
         return redirect(url_for("topologie"))
 
-    source_id, destination_id = sorted((source_id, destination_id))
+    source_id, destination_id = sorted((parent_id, child_id))
     with closing(connecter_db()) as db:
         existants = db.execute(
             """
@@ -4610,14 +4851,32 @@ def ajouter_liaison_topologie():
         if existants != 2:
             flash("Un des équipements sélectionnés est introuvable.", "warning")
             return redirect(url_for("topologie"))
+        cycle = db.execute(
+            """
+            WITH RECURSIVE descendants(id) AS (
+                SELECT child_id FROM equipement_liaisons
+                WHERE parent_id = ?
+                UNION
+                SELECT liaison.child_id
+                FROM equipement_liaisons liaison
+                JOIN descendants ON liaison.parent_id = descendants.id
+            )
+            SELECT 1 FROM descendants WHERE id = ? LIMIT 1
+            """,
+            (child_id, parent_id),
+        ).fetchone()
+        if cycle is not None:
+            flash("Cette liaison créerait une boucle dans la hiérarchie.", "warning")
+            return redirect(url_for("topologie"))
         try:
             with db:
                 db.execute(
                     """
                     INSERT INTO equipement_liaisons (
                         equipement_source_id, equipement_destination_id,
-                        type_liaison, etiquette, capacite, cree_le
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        type_liaison, etiquette, capacite, parent_id, child_id,
+                        cree_le
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         source_id,
@@ -4625,6 +4884,8 @@ def ajouter_liaison_topologie():
                         type_liaison,
                         etiquette,
                         capacite,
+                        parent_id,
+                        child_id,
                         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     ),
                 )
@@ -4635,7 +4896,7 @@ def ajouter_liaison_topologie():
     enregistrer_activite(
         "topologie",
         "Liaison réseau ajoutée",
-        f"Équipements #{source_id} et #{destination_id} · {type_liaison}",
+        f"Équipement amont #{parent_id} → aval #{child_id} · {type_liaison}",
         source="interface",
     )
     flash("Liaison réseau ajoutée à la topologie.", "success")
@@ -4954,6 +5215,153 @@ def api_v1_mesures(tenant_slug):
                 statut = "déjà enregistrée"
     code = 201 if statut == "enregistrée" else 200
     return jsonify({"id": mesure_id, "statut": statut}), code
+
+
+def configuration_telegram(slug):
+    suffixe = (
+        "NETWATCH"
+        if slug == TENANT_DEFAULT_SLUG
+        else f"NETWATCH_{re.sub(r'[^A-Z0-9]+', '_', slug.upper()).strip('_')}"
+    )
+    return {
+        "bot_token": os.environ.get(f"{suffixe}_TELEGRAM_BOT_TOKEN", ""),
+        "secret": os.environ.get(f"{suffixe}_TELEGRAM_WEBHOOK_SECRET", ""),
+        "chat_ids": {
+            valeur.strip()
+            for valeur in os.environ.get(
+                f"{suffixe}_TELEGRAM_ALLOWED_CHAT_IDS",
+                "",
+            ).split(",")
+            if valeur.strip()
+        },
+        "user_ids": {
+            valeur.strip()
+            for valeur in os.environ.get(
+                f"{suffixe}_TELEGRAM_ALLOWED_USER_IDS",
+                "",
+            ).split(",")
+            if valeur.strip()
+        },
+    }
+
+
+def envoyer_reponse_telegram(bot_token, chat_id, texte):
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    contenu = json.dumps(
+        {"chat_id": chat_id, "text": texte},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    requete = urllib.request.Request(
+        url,
+        data=contenu,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(requete, timeout=5) as reponse:
+            resultat = json.loads(reponse.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        LOGGER.error("Échec d’envoi d’une réponse ChatOps Telegram.")
+        return False
+    return (
+        reponse.status == 200
+        and isinstance(resultat, dict)
+        and resultat.get("ok") is True
+    )
+
+
+@app.route("/webhooks/telegram/<tenant_slug>", methods=["POST"])
+def webhook_telegram(tenant_slug):
+    if request.content_length is not None and request.content_length > 16 * 1024:
+        return jsonify({"erreur": "Événement Telegram trop volumineux."}), 413
+    if not request.is_json:
+        return jsonify({"erreur": "Le contenu Telegram doit être au format JSON."}), 415
+    configuration = configuration_telegram(tenant_slug)
+    secret_recu = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token",
+        "",
+    )
+    if not configuration["secret"] or not hmac.compare_digest(
+        secret_recu.encode("utf-8"),
+        configuration["secret"].encode("utf-8"),
+    ):
+        return jsonify({"erreur": "Signature Telegram invalide."}), 403
+    if (
+        not configuration["bot_token"]
+        or not configuration["chat_ids"]
+        or not configuration["user_ids"]
+    ):
+        return jsonify({"erreur": "ChatOps Telegram non configuré."}), 503
+
+    try:
+        corps = request.get_data(cache=False)
+        if len(corps) > 16 * 1024:
+            return jsonify({"erreur": "Événement Telegram trop volumineux."}), 413
+        update = json.loads(corps)
+    except (TypeError, ValueError):
+        return jsonify({"erreur": "Événement Telegram JSON invalide."}), 400
+    if not isinstance(update, dict):
+        return jsonify({"erreur": "Événement Telegram JSON invalide."}), 400
+    message = update.get("message")
+    if not isinstance(message, dict):
+        return jsonify({"ok": True})
+    chat = message.get("chat")
+    texte_recu = message.get("text")
+    if not isinstance(chat, dict) or not isinstance(texte_recu, str):
+        return jsonify({"ok": True})
+
+    chat_id = str(chat.get("id", ""))
+    if chat_id not in configuration["chat_ids"]:
+        return jsonify({"erreur": "Conversation non autorisée."}), 403
+    utilisateur_telegram = message.get("from")
+    if (
+        not isinstance(utilisateur_telegram, dict)
+        or str(utilisateur_telegram.get("id", ""))
+        not in configuration["user_ids"]
+    ):
+        return jsonify({"erreur": "Utilisateur Telegram non autorisé."}), 403
+    commande = texte_recu.strip().split(maxsplit=1)[0].split("@", 1)[0].lower()
+
+    if commande == "/statut":
+        with closing(connecter_db()) as db:
+            total = db.execute(
+                "SELECT COUNT(*) FROM equipements"
+            ).fetchone()[0]
+            disponibles = db.execute(
+                "SELECT COUNT(*) FROM equipements WHERE statut = 'Disponible'"
+            ).fetchone()[0]
+            en_panne = db.execute(
+                "SELECT COUNT(*) FROM equipements WHERE statut = ?",
+                (STATUT_EN_PANNE,),
+            ).fetchone()[0]
+            incidents_ouverts = db.execute(
+                "SELECT COUNT(*) FROM incidents WHERE statut = 'Ouvert'"
+            ).fetchone()[0]
+        reponse = (
+            f"NetWatch · {g.tenant['nom']}\n"
+            f"Équipements : {total}\n"
+            f"Disponibles : {disponibles}\n"
+            f"En panne : {en_panne}\n"
+            f"Incidents ouverts : {incidents_ouverts}"
+        )
+    elif commande == "/aide":
+        reponse = (
+            "Commandes disponibles : /statut. "
+            "Les commandes qui modifient le réseau ne sont pas activées."
+        )
+    else:
+        reponse = (
+            "Commande non disponible. Utilisez /statut ou /aide; "
+            "aucune action distante n’est exécutée par ChatOps."
+        )
+
+    if not envoyer_reponse_telegram(
+        configuration["bot_token"],
+        chat_id,
+        reponse,
+    ):
+        return jsonify({"erreur": "Réponse Telegram indisponible."}), 502
+    return jsonify({"ok": True})
 
 
 def erreurs_equipement(valeurs, types, vlans):
